@@ -1,0 +1,27 @@
+:root {
+  --fc-bg: #f5f7fb;
+  --fc-surface: #ffffff;
+  --fc-border: #e4e7ed;
+  --fc-primary: #3b82f6;
+  --fc-text: #1e293b;
+  --fc-muted: #64748b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  background-color: var(--fc-bg);
+  color: var(--fc-text);
+}
+
+.vue-flow__node {
+  border-radius: 10px;
+}
