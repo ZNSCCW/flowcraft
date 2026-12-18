@@ -73,3 +73,58 @@ export interface WorkflowDetail {
   createdAt: string
   updatedAt: string
 }
+
+export type NodeRunStatus = 'PENDING' | 'RUNNING' | 'RETRYING' | 'SUCCESS' | 'FAILED' | 'SKIPPED'
+export type ExecutionRunStatus = 'PENDING' | 'RUNNING' | 'SUCCESS' | 'FAILED' | 'CANCELED'
+
+export interface ValidateGraphResponse {
+  valid: boolean
+  topologicalOrder: string[]
+  entryNodeIds: string[]
+  nodeCount: number
+  edgeCount: number
+}
+
+export interface NodeExecutionSnapshot {
+  id: number
+  nodeId: string
+  nodeName: string
+  nodeType: FlowNodeType
+  status: NodeRunStatus
+  attemptCount: number
+  reused: boolean
+  input: unknown
+  output: unknown
+  errorMessage: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  durationMs: number | null
+}
+
+export interface ExecutionSummary {
+  id: number
+  workflowId: number
+  triggerType: string
+  status: ExecutionRunStatus
+  errorMessage: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  durationMs: number | null
+  createdAt: string
+}
+
+export interface ExecutionDetail {
+  id: number
+  workflowId: number
+  versionId: number | null
+  triggerType: string
+  parentExecutionId: number | null
+  status: ExecutionRunStatus
+  triggerPayload: unknown
+  errorMessage: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  durationMs: number | null
+  createdAt: string
+  nodes: NodeExecutionSnapshot[]
+}
