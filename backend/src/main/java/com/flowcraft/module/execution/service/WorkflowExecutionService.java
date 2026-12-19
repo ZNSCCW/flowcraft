@@ -121,6 +121,21 @@ public class WorkflowExecutionService {
             }
 
             @Override
+            public void onNodeRetrying(NodeDef node, int failedAttempt, int maxRetries, long nextBackoffMs, String lastError) {
+                Long rowId = nodeRowIds.get(node.id());
+                if (rowId == null) {
+                    return;
+                }
+                WfNodeExecution patch = new WfNodeExecution();
+                patch.setId(rowId);
+                patch.setStatus(NodeStatus.RETRYING.name());
+                patch.setAttemptCount(failedAttempt);
+                patch.setErrorMessage("Attempt " + failedAttempt + "/" + (maxRetries + 1)
+                        + " failed (" + lastError + "), retrying in " + nextBackoffMs + "ms");
+                nodeExecutionMapper.updateById(patch);
+            }
+
+            @Override
             public void onNodeCompleted(NodeExecutionRecord rec) {
                 updateNodeFinalSnapshot(nodeRowIds.get(rec.nodeId()), rec);
             }

@@ -1,5 +1,6 @@
 package com.flowcraft.engine.scheduler;
 
+import com.flowcraft.common.BusinessException;
 import com.flowcraft.engine.executor.NodeExecutionContext;
 import com.flowcraft.engine.executor.NodeExecutionResult;
 import com.flowcraft.engine.executor.NodeExecutor;
@@ -23,8 +24,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -164,6 +169,7 @@ public class DagScheduler {
             Instant startedAt = Instant.now();
             long startNanos = System.nanoTime();
             Map<String, Object> resolvedInput = Map.of();
+            int executedAttempts = 0;
 
             try {
                 // Fast-path for resume-from-failure (M3): reuse previously succeeded node output
@@ -188,18 +194,45 @@ public class DagScheduler {
                         ? node.config()
                         : templateResolver.resolveMap(node.config(), snapshotVars);
 
-                listener.onNodeStarting(node, 1, resolvedInput);
-
+                RetryPolicy retryPolicy = RetryPolicy.fromConfig(resolvedInput);
                 NodeExecutor nodeExecutor = executorRegistry.getRequired(node.type());
                 NodeExecutionContext ctx = new NodeExecutionContext(executionId, node, resolvedInput, snapshotVars);
-                NodeExecutionResult result = nodeExecutor.execute(ctx);
+
+                int maxAttempts = 1 + retryPolicy.maxRetries();
+                NodeExecutionResult result = null;
+                Throwable lastFailure = null;
+
+                for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                    executedAttempts = attempt;
+                    listener.onNodeStarting(node, attempt, resolvedInput);
+                    try {
+                        result = invokeWithTimeout(nodeExecutor, ctx, retryPolicy.nodeTimeoutMs(), executor);
+                        lastFailure = null;
+                        break;
+                    } catch (Throwable ex) {
+                        lastFailure = ex;
+                        boolean canRetry = isRetryable(ex) && attempt < maxAttempts && !failed;
+                        if (!canRetry) {
+                            break;
+                        }
+                        long delayMs = retryPolicy.backoffDelayMs(attempt);
+                        listener.onNodeRetrying(node, attempt, retryPolicy.maxRetries(), delayMs, extractErrorMessage(ex));
+                        if (delayMs > 0) {
+                            Thread.sleep(delayMs);
+                        }
+                    }
+                }
+
+                if (lastFailure != null) {
+                    throw lastFailure;
+                }
 
                 long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
                 runtimeVariables.put(nodeId, result.output());
 
                 NodeExecutionRecord rec = new NodeExecutionRecord(
                         node.id(), node.label(), node.type(),
-                        NodeStatus.SUCCESS, 1, false,
+                        NodeStatus.SUCCESS, executedAttempts, false,
                         resolvedInput, result.output(), result.selectedHandle(),
                         null, startedAt, Instant.now(), durationMs
                 );
@@ -207,13 +240,14 @@ public class DagScheduler {
                 listener.onNodeCompleted(rec);
                 onNodeSucceeded(nodeId, result.selectedHandle(), executor);
             } catch (Throwable ex) {
+                if (ex instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
                 long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
-                String errMsg = (ex.getMessage() != null && !ex.getMessage().isBlank())
-                        ? ex.getMessage()
-                        : ex.getClass().getSimpleName();
+                String errMsg = extractErrorMessage(ex);
                 NodeExecutionRecord rec = new NodeExecutionRecord(
                         node.id(), node.label(), node.type(),
-                        NodeStatus.FAILED, 1, false,
+                        NodeStatus.FAILED, Math.max(1, executedAttempts), false,
                         resolvedInput, Map.of(), null,
                         errMsg, startedAt, Instant.now(), durationMs
                 );
@@ -235,6 +269,32 @@ public class DagScheduler {
                     }
                 }
             }
+        }
+
+        private NodeExecutionResult invokeWithTimeout(NodeExecutor nodeExecutor,
+                                                      NodeExecutionContext ctx,
+                                                      long timeoutMs,
+                                                      ExecutorService executor) throws Throwable {
+            Future<NodeExecutionResult> attemptFuture = executor.submit(() -> nodeExecutor.execute(ctx));
+            try {
+                return attemptFuture.get(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException ex) {
+                attemptFuture.cancel(true);
+                throw new TimeoutException("Node '" + ctx.node().id() + "' timed out after " + timeoutMs + "ms");
+            } catch (ExecutionException ex) {
+                throw (ex.getCause() != null) ? ex.getCause() : ex;
+            }
+        }
+
+        private boolean isRetryable(Throwable ex) {
+            // Deterministic config/validation/security errors should fail fast without retrying
+            return !(ex instanceof BusinessException) && !(ex instanceof InterruptedException) && !(ex instanceof Error);
+        }
+
+        private String extractErrorMessage(Throwable ex) {
+            return (ex.getMessage() != null && !ex.getMessage().isBlank())
+                    ? ex.getMessage()
+                    : ex.getClass().getSimpleName();
         }
 
         private void onNodeSucceeded(String nodeId, String selectedHandle, ExecutorService executor) {

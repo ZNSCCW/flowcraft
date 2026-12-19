@@ -14,6 +14,9 @@ public interface ExecutionEventListener {
     default void onNodeStarting(NodeDef node, int attempt, Map<String, Object> resolvedInput) {
     }
 
+    default void onNodeRetrying(NodeDef node, int failedAttempt, int maxRetries, long nextBackoffMs, String lastError) {
+    }
+
     default void onNodeCompleted(NodeExecutionRecord record) {
     }
 
