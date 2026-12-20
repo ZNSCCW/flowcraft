@@ -14,6 +14,12 @@ public final class ExecutionDtos {
     ) {
     }
 
+    public record ResumeExecutionRequest(
+            Map<String, Object> overrideTriggerPayload,
+            List<String> forceRerunNodeIds
+    ) {
+    }
+
     public record ValidateGraphResponse(
             boolean valid,
             List<String> topologicalOrder,

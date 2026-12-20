@@ -5,6 +5,7 @@ import com.flowcraft.config.SecurityUser;
 import com.flowcraft.module.execution.dto.ExecutionDtos.DryRunRequest;
 import com.flowcraft.module.execution.dto.ExecutionDtos.ExecutionDetailDto;
 import com.flowcraft.module.execution.dto.ExecutionDtos.ExecutionSummaryDto;
+import com.flowcraft.module.execution.dto.ExecutionDtos.ResumeExecutionRequest;
 import com.flowcraft.module.execution.dto.ExecutionDtos.ValidateGraphResponse;
 import com.flowcraft.module.execution.service.WorkflowExecutionService;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -55,5 +56,16 @@ public class WorkflowRunEndpoint {
     public ApiResponse<ExecutionDetailDto> getExecutionDetail(@AuthenticationPrincipal SecurityUser principal,
                                                               @PathVariable("executionId") Long executionId) {
         return ApiResponse.ok(executionService.getExecutionDetail(principal.userId(), executionId));
+    }
+
+    @PostMapping("/executions/{executionId}/resume")
+    public ApiResponse<ExecutionDetailDto> resumeExecution(
+            @AuthenticationPrincipal SecurityUser principal,
+            @PathVariable("executionId") Long executionId,
+            @RequestBody(required = false) ResumeExecutionRequest body) {
+        Map<String, Object> overridePayload = (body == null) ? null : body.overrideTriggerPayload();
+        List<String> forceRerun = (body == null) ? null : body.forceRerunNodeIds();
+        return ApiResponse.ok(executionService.resumeExecution(
+                principal.userId(), executionId, overridePayload, forceRerun));
     }
 }

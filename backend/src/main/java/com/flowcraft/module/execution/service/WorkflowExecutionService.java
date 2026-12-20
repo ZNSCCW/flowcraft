@@ -1,13 +1,17 @@
 package com.flowcraft.module.execution.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.flowcraft.common.BusinessException;
 import com.flowcraft.common.ErrorCode;
+import com.flowcraft.engine.executor.NodeExecutionResult;
 import com.flowcraft.engine.executor.NodeExecutor;
 import com.flowcraft.engine.executor.NodeExecutorRegistry;
 import com.flowcraft.engine.model.CompiledDag;
+import com.flowcraft.engine.model.EdgeDef;
 import com.flowcraft.engine.model.NodeDef;
+import com.flowcraft.engine.model.NodeType;
 import com.flowcraft.engine.parser.DagParser;
 import com.flowcraft.engine.scheduler.DagExecutionResult;
 import com.flowcraft.engine.scheduler.DagScheduler;
@@ -30,9 +34,13 @@ import org.springframework.stereotype.Service;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @Service
 public class WorkflowExecutionService {
@@ -78,14 +86,75 @@ public class WorkflowExecutionService {
         WfWorkflow workflow = requireOwnedWorkflow(ownerId, workflowId);
         CompiledDag dag = compileAndValidateExecutors(workflow.getDraftGraphJson());
         Map<String, Object> safePayload = (triggerPayload == null) ? Map.of() : triggerPayload;
+        return runCompiledDag(ownerId, workflow, dag, "MANUAL", null, safePayload, Map.of());
+    }
 
+    public ExecutionDetailDto resumeExecution(Long ownerId,
+                                              Long parentExecutionId,
+                                              Map<String, Object> overrideTriggerPayload,
+                                              List<String> forceRerunNodeIds) {
+        WfExecution parent = executionMapper.selectById(parentExecutionId);
+        if (parent == null) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "Execution not found");
+        }
+        if (!ownerId.equals(parent.getOwnerId())) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "You do not own this execution");
+        }
+        if (!ExecutionStatus.FAILED.name().equals(parent.getStatus())) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST,
+                    "Only FAILED executions can be resumed, current status: " + parent.getStatus());
+        }
+
+        WfWorkflow workflow = requireOwnedWorkflow(ownerId, parent.getWorkflowId());
+        CompiledDag dag = compileAndValidateExecutors(workflow.getDraftGraphJson());
+
+        Map<String, Object> effectivePayload = (overrideTriggerPayload != null)
+                ? overrideTriggerPayload
+                : fromJsonToMap(parent.getTriggerPayload());
+
+        Set<String> invalidatedIds = collectDownstreamInvalidations(dag, forceRerunNodeIds);
+        List<WfNodeExecution> parentNodes = nodeExecutionMapper.selectList(new LambdaQueryWrapper<WfNodeExecution>()
+                .eq(WfNodeExecution::getExecutionId, parentExecutionId)
+                .orderByAsc(WfNodeExecution::getId));
+
+        Map<String, NodeExecutionResult> reusedResults = new LinkedHashMap<>();
+        for (WfNodeExecution prev : parentNodes) {
+            if (!NodeStatus.SUCCESS.name().equals(prev.getStatus())) {
+                continue;
+            }
+            if (invalidatedIds.contains(prev.getNodeId())) {
+                continue;
+            }
+            NodeDef currentNode = dag.getNode(prev.getNodeId());
+            if (currentNode == null || !currentNode.type().name().equals(prev.getNodeType())) {
+                continue;
+            }
+            Map<String, Object> prevOutput = fromJsonToMap(prev.getOutputJson());
+            String selectedHandle = null;
+            if (currentNode.type() == NodeType.CONDITION_IF && prevOutput.get("branch") != null) {
+                selectedHandle = String.valueOf(prevOutput.get("branch"));
+            }
+            reusedResults.put(prev.getNodeId(), new NodeExecutionResult(prevOutput, selectedHandle));
+        }
+
+        return runCompiledDag(ownerId, workflow, dag, "RESUME", parent.getId(), effectivePayload, reusedResults);
+    }
+
+    private ExecutionDetailDto runCompiledDag(Long ownerId,
+                                              WfWorkflow workflow,
+                                              CompiledDag dag,
+                                              String triggerType,
+                                              Long parentExecutionId,
+                                              Map<String, Object> triggerPayload,
+                                              Map<String, NodeExecutionResult> reusedResults) {
         WfExecution execution = new WfExecution();
         execution.setWorkflowId(workflow.getId());
         execution.setVersionId(null);
         execution.setOwnerId(ownerId);
-        execution.setTriggerType("MANUAL");
+        execution.setTriggerType(triggerType);
+        execution.setParentExecutionId(parentExecutionId);
         execution.setStatus(ExecutionStatus.RUNNING.name());
-        execution.setTriggerPayload(toJson(safePayload));
+        execution.setTriggerPayload(toJson(triggerPayload));
         execution.setStartedAt(LocalDateTime.now());
         executionMapper.insert(execution);
 
@@ -152,7 +221,7 @@ public class WorkflowExecutionService {
         };
 
         DagExecutionResult result = dagScheduler.execute(
-                execution.getId(), dag, safePayload, Map.of(), persistenceListener
+                execution.getId(), dag, triggerPayload, reusedResults, persistenceListener
         );
 
         WfExecution finishPatch = new WfExecution();
@@ -165,6 +234,28 @@ public class WorkflowExecutionService {
         executionMapper.updateById(finishPatch);
 
         return getExecutionDetail(ownerId, execution.getId());
+    }
+
+    private Set<String> collectDownstreamInvalidations(CompiledDag dag, List<String> forceRerunNodeIds) {
+        if (forceRerunNodeIds == null || forceRerunNodeIds.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> invalidated = new HashSet<>();
+        Deque<String> queue = new ArrayDeque<>();
+        for (String nodeId : forceRerunNodeIds) {
+            if (nodeId != null && dag.nodesById().containsKey(nodeId) && invalidated.add(nodeId)) {
+                queue.addLast(nodeId);
+            }
+        }
+        while (!queue.isEmpty()) {
+            String current = queue.removeFirst();
+            for (EdgeDef edge : dag.getOutgoing(current)) {
+                if (invalidated.add(edge.target())) {
+                    queue.addLast(edge.target());
+                }
+            }
+        }
+        return invalidated;
     }
 
     public List<ExecutionSummaryDto> listByWorkflow(Long ownerId, Long workflowId, int limit) {
@@ -297,6 +388,18 @@ public class WorkflowExecutionService {
             return objectMapper.readValue(raw, Object.class);
         } catch (Exception ignored) {
             return raw;
+        }
+    }
+
+    private Map<String, Object> fromJsonToMap(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return Map.of();
+        }
+        try {
+            Map<String, Object> parsed = objectMapper.readValue(raw, new TypeReference<>() {});
+            return (parsed == null) ? Map.of() : parsed;
+        } catch (Exception ignored) {
+            return Map.of();
         }
     }
 
