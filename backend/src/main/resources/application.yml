@@ -40,3 +40,7 @@ flowcraft:
     allowed-origins:
       - http://localhost:5173
       - http://127.0.0.1:5173
+  http:
+    allow-private-network: ${FLOWCRAFT_ALLOW_PRIVATE_NETWORK:false}
+    max-redirects: 3
+    max-response-bytes: 1048576

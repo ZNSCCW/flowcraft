@@ -8,6 +8,7 @@ import com.flowcraft.engine.executor.ManualTriggerExecutor;
 import com.flowcraft.engine.executor.NodeExecutionContext;
 import com.flowcraft.engine.executor.NodeExecutionResult;
 import com.flowcraft.engine.executor.NodeExecutorRegistry;
+import com.flowcraft.engine.executor.UrlSecurityGuard;
 import com.flowcraft.engine.expression.SafeExpressionEvaluator;
 import com.flowcraft.engine.model.NodeDef;
 import com.flowcraft.engine.model.NodeType;
@@ -17,7 +18,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -56,6 +59,22 @@ class NodeExecutorTest {
         server.createContext("/api/fail", exchange -> {
             byte[] resp = "{\"error\":\"upstream boom\"}".getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(500, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.createContext("/api/redirect-ok", exchange -> {
+            exchange.getResponseHeaders().add("Location", "/api/repo");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        server.createContext("/api/redirect-ssrf", exchange -> {
+            exchange.getResponseHeaders().add("Location", "http://169.254.169.254/latest/meta-data/");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        server.createContext("/api/huge", exchange -> {
+            byte[] resp = "x".repeat(12_000).getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
             exchange.getResponseBody().write(resp);
             exchange.close();
         });
@@ -105,10 +124,12 @@ class NodeExecutorTest {
     }
 
     @Test
-    void conditionIfSelectsTrueOrFalseBranchHandle() {
+    void conditionIfSelectsTrueOrFalseAndValidatesExpressionSyntax() {
         ConditionIfExecutor executor = new ConditionIfExecutor(new SafeExpressionEvaluator());
         NodeDef node = new NodeDef("if_1", NodeType.CONDITION_IF, "星标判断", null,
                 Map.of("expression", "http_1.status == 200 && http_1.body.stars >= 500"));
+
+        executor.validateConfig(node);
 
         NodeExecutionResult yes = executor.execute(new NodeExecutionContext(
                 1L, node, node.config(), Map.of("http_1", Map.of("status", 200, "body", Map.of("stars", 520)))));
@@ -119,12 +140,18 @@ class NodeExecutorTest {
                 1L, node, node.config(), Map.of("http_1", Map.of("status", 200, "body", Map.of("stars", 10)))));
         assertThat(no.selectedHandle()).isEqualTo("false");
         assertThat(no.output()).containsEntry("matched", false);
+
+        NodeDef badIf = new NodeDef("if_bad", NodeType.CONDITION_IF, "坏表达式", null,
+                Map.of("expression", "http_1.msg matches '(a+)+$'"));
+        assertThatThrownBy(() -> executor.validateConfig(badIf))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("Disallowed construct");
     }
 
     @Test
     @SuppressWarnings("unchecked")
-    void httpExecutorHandlesGetPostJsonAndFailureModes() throws Exception {
-        HttpRequestExecutor executor = new HttpRequestExecutor(MAPPER);
+    void httpExecutorHandlesGetPostRedirectAndFailureModes() throws Exception {
+        HttpRequestExecutor executor = new HttpRequestExecutor(MAPPER, new UrlSecurityGuard(true), 3, 1_048_576);
 
         // 1) GET + auto JSON parsing
         NodeDef getNode = new NodeDef("http_get", NodeType.HTTP_REQUEST, "GET", null,
@@ -147,7 +174,12 @@ class NodeExecutorTest {
         Map<String, Object> echoBody = (Map<String, Object>) postRes.output().get("body");
         assertThat(echoBody).containsEntry("method", "POST").containsEntry("token", "secret-42");
 
-        // 3) 500 error with failOnHttpError=false vs true
+        // 3) Valid 302 redirect followed manually
+        Map<String, Object> redirCfg = Map.of("method", "GET", "url", baseUrl + "/api/redirect-ok");
+        NodeExecutionResult redirRes = executor.execute(new NodeExecutionContext(1L, getNode, redirCfg, Map.of()));
+        assertThat(redirRes.output()).containsEntry("status", 200).containsEntry("redirectCount", 1);
+
+        // 4) 500 error with failOnHttpError=false vs true
         Map<String, Object> softFailCfg = Map.of("method", "GET", "url", baseUrl + "/api/fail", "failOnHttpError", false);
         NodeExecutionResult softRes = executor.execute(new NodeExecutionContext(1L, getNode, softFailCfg, Map.of()));
         assertThat(softRes.output()).containsEntry("status", 500).containsEntry("ok", false);
@@ -157,10 +189,62 @@ class NodeExecutorTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("500");
 
-        // 4) Non-HTTP scheme rejected
-        Map<String, Object> fileCfg = Map.of("method", "GET", "url", "file:///etc/passwd");
-        assertThatThrownBy(() -> executor.execute(new NodeExecutionContext(1L, getNode, fileCfg, Map.of())))
+        // 5) Malformed URL & non-HTTP scheme wrapped as deterministic BusinessException
+        assertThatThrownBy(() -> executor.execute(new NodeExecutionContext(1L, getNode,
+                Map.of("method", "GET", "url", "http://bad host:abc"), Map.of())))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("Malformed HTTP URL");
+
+        assertThatThrownBy(() -> executor.execute(new NodeExecutionContext(1L, getNode,
+                Map.of("method", "GET", "url", "file:///etc/passwd"), Map.of())))
                 .isInstanceOf(BusinessException.class)
                 .hasMessageContaining("only allows http/https");
+    }
+
+    @Test
+    void urlSecurityGuardBlocksPrivateCloudMetadataAnd302SsrfAndOversizedResponse() throws Exception {
+        UrlSecurityGuard strictGuard = new UrlSecurityGuard(false);
+
+        List<String> blockedIps = List.of(
+                "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.10",
+                "169.254.169.254", "100.100.100.200", "0.0.0.0", "224.0.0.1",
+                "::1", "fc00::1", "fe80::1"
+        );
+        for (String ip : blockedIps) {
+            assertThat(UrlSecurityGuard.isBlockedAddress(InetAddress.getByName(ip)))
+                    .as("IP must be blocked: " + ip)
+                    .isTrue();
+        }
+        assertThat(UrlSecurityGuard.isBlockedAddress(InetAddress.getByName("93.184.216.34"))).isFalse();
+
+        // Direct private request blocked by default HttpRequestExecutor
+        HttpRequestExecutor defaultExecutor = new HttpRequestExecutor(MAPPER);
+        NodeDef node = new NodeDef("ssrf", NodeType.HTTP_REQUEST, "SSRF", null, Map.of());
+        assertThatThrownBy(() -> defaultExecutor.execute(new NodeExecutionContext(
+                1L, node, Map.of("method", "GET", "url", baseUrl + "/api/repo"), Map.of())))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("Blocked outbound request");
+
+        // 302 Redirect SSRF bypass test: allow hop 1 mock server, enforce strict check on hop 2 (169.254.169.254)
+        UrlSecurityGuard hopCheckingGuard = new UrlSecurityGuard(false) {
+            @Override
+            public void validateUri(URI uri) {
+                if ("127.0.0.1".equals(uri.getHost()) && uri.getPort() == server.getAddress().getPort()) {
+                    return;
+                }
+                super.validateUri(uri);
+            }
+        };
+        HttpRequestExecutor redirectGuardExecutor = new HttpRequestExecutor(MAPPER, hopCheckingGuard, 3, 4096);
+        assertThatThrownBy(() -> redirectGuardExecutor.execute(new NodeExecutionContext(
+                1L, node, Map.of("method", "GET", "url", baseUrl + "/api/redirect-ssrf"), Map.of())))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("Blocked outbound request");
+
+        // Streaming bounded body read aborts oversized 12KB response when cap is 4096 bytes
+        assertThatThrownBy(() -> redirectGuardExecutor.execute(new NodeExecutionContext(
+                1L, node, Map.of("method", "GET", "url", baseUrl + "/api/huge"), Map.of())))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("exceeded max limit");
     }
 }

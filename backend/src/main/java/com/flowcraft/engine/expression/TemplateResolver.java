@@ -103,7 +103,12 @@ public class TemplateResolver {
             Matcher indexed = INDEX_SEGMENT.matcher(segment);
             if (indexed.matches()) {
                 String key = indexed.group(1);
-                int idx = Integer.parseInt(indexed.group(2));
+                int idx;
+                try {
+                    idx = Integer.parseInt(indexed.group(2));
+                } catch (NumberFormatException ignored) {
+                    return null;
+                }
                 current = readProperty(current, key);
                 current = readIndex(current, idx);
             } else {

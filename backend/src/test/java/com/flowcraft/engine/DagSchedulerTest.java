@@ -8,6 +8,7 @@ import com.flowcraft.engine.executor.NodeExecutionContext;
 import com.flowcraft.engine.executor.NodeExecutionResult;
 import com.flowcraft.engine.executor.NodeExecutor;
 import com.flowcraft.engine.executor.NodeExecutorRegistry;
+import com.flowcraft.engine.executor.UrlSecurityGuard;
 import com.flowcraft.engine.expression.SafeExpressionEvaluator;
 import com.flowcraft.engine.expression.TemplateResolver;
 import com.flowcraft.engine.model.CompiledDag;
@@ -270,7 +271,7 @@ class DagSchedulerTest {
                     new NodeExecutorRegistry(List.of(
                             new ManualTriggerExecutor(),
                             new ConditionIfExecutor(expressionEvaluator),
-                            new HttpRequestExecutor(mapper)
+                            new HttpRequestExecutor(mapper, new UrlSecurityGuard(true), 3, 1_048_576)
                     )),
                     templateResolver
             );
@@ -298,7 +299,7 @@ class DagSchedulerTest {
             assertThat(res.status()).isEqualTo(ExecutionStatus.SUCCESS);
             assertThat(res.nodeRecords().get("is_ok").selectedHandle()).isEqualTo("true");
             assertThat(res.nodeRecords().get("report").output()).containsEntry("status", 200);
-            assertThat(String.valueOf(res.nodeRecords().get("report").output().get("rawBody")))
+            assertThat(String.valueOf(res.nodeRecords().get("report").output().get("body")))
                     .contains("zhikeban-rag")
                     .contains("45");
         } finally {

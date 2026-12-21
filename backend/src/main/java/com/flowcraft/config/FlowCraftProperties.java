@@ -10,6 +10,7 @@ public class FlowCraftProperties {
     private Jwt jwt = new Jwt();
     private Credential credential = new Credential();
     private Cors cors = new Cors();
+    private Http http = new Http();
 
     public Jwt getJwt() {
         return jwt;
@@ -33,6 +34,14 @@ public class FlowCraftProperties {
 
     public void setCors(Cors cors) {
         this.cors = cors;
+    }
+
+    public Http getHttp() {
+        return http;
+    }
+
+    public void setHttp(Http http) {
+        this.http = http;
     }
 
     public static class Jwt {
@@ -77,6 +86,36 @@ public class FlowCraftProperties {
 
         public void setAllowedOrigins(List<String> allowedOrigins) {
             this.allowedOrigins = allowedOrigins;
+        }
+    }
+
+    public static class Http {
+        private boolean allowPrivateNetwork = false;
+        private int maxRedirects = 3;
+        private int maxResponseBytes = 1_048_576;
+
+        public boolean isAllowPrivateNetwork() {
+            return allowPrivateNetwork;
+        }
+
+        public void setAllowPrivateNetwork(boolean allowPrivateNetwork) {
+            this.allowPrivateNetwork = allowPrivateNetwork;
+        }
+
+        public int getMaxRedirects() {
+            return maxRedirects;
+        }
+
+        public void setMaxRedirects(int maxRedirects) {
+            this.maxRedirects = maxRedirects;
+        }
+
+        public int getMaxResponseBytes() {
+            return maxResponseBytes;
+        }
+
+        public void setMaxResponseBytes(int maxResponseBytes) {
+            this.maxResponseBytes = maxResponseBytes;
         }
     }
 }

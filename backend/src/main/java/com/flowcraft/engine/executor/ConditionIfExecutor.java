@@ -31,6 +31,7 @@ public class ConditionIfExecutor implements NodeExecutor {
             throw new BusinessException(ErrorCode.WORKFLOW_INVALID_GRAPH,
                     "CONDITION_IF node '" + node.id() + "' requires a non-blank 'expression'");
         }
+        expressionEvaluator.validateSyntax(s);
     }
 
     @Override

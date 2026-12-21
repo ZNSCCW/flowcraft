@@ -25,12 +25,15 @@ class ExpressionEngineTest {
         sampleContext = Map.of(
                 "trigger", Map.of(
                         "user", "ZNSCCW",
+                        "email", "alice@example.com",
+                        "label", "new user",
                         "body", Map.of("repo", "flowcraft", "threshold", 100)
                 ),
                 "http_1", Map.of(
                         "status", 200,
                         "body", Map.of(
                                 "stars", 256,
+                                "runtime", "java21",
                                 "msg", "service timeout detected",
                                 "items", List.of(
                                         Map.of("name", "alpha", "price", 40),
@@ -48,6 +51,9 @@ class ExpressionEngineTest {
 
         Object itemName = templateResolver.resolveString("{{http_1.body.items[1].name}}", sampleContext);
         assertThat(itemName).isEqualTo("beta");
+
+        // Overflowed index must safely return null instead of throwing NumberFormatException
+        assertThat(templateResolver.extractPath("http_1.body.items[999999999999].name", sampleContext)).isNull();
     }
 
     @Test
@@ -66,13 +72,18 @@ class ExpressionEngineTest {
     }
 
     @Test
-    void sandboxEvaluatesValidConditionsAndRegex() {
+    void astSandboxEvaluatesValidConditionsWithoutRegexFalsePositives() {
         assertThat(evaluator.evaluateBoolean(
                 "http_1.status == 200 && http_1.body.stars > trigger.body.threshold", sampleContext))
                 .isTrue();
 
         assertThat(evaluator.evaluateBoolean(
-                "http_1.body.items[1].price >= 180 && http_1.body.msg matches '.*timeout.*'", sampleContext))
+                "http_1.body.items[1].price >= 180 && http_1.body.runtime == 'java21'", sampleContext))
+                .isTrue();
+
+        // Strings containing '@', 'new ', or field named 'runtime' must NOT be false-positived
+        assertThat(evaluator.evaluateBoolean(
+                "trigger.email == 'alice@example.com' && trigger.label == 'new user'", sampleContext))
                 .isTrue();
 
         assertThat(evaluator.evaluateBoolean("{{ http_1.status == 500 }}", sampleContext))
@@ -80,27 +91,43 @@ class ExpressionEngineTest {
     }
 
     @Test
-    void sandboxBlocksRceAndUnsafeReflectionPayloads() {
+    void astSandboxBlocksRceRedosAndCollectionExplosionPayloads() {
         List<String> attacks = List.of(
                 "T(java.lang.Runtime).getRuntime().exec('calc')",
                 "new java.lang.ProcessBuilder('whoami').start()",
                 "trigger.getClass().forName('java.lang.Runtime')",
                 "@workflowService.delete(1L, 1L)",
-                "http_1.body.msg.substring(0, 3)"
+                "http_1.body.msg.substring(0, 3)",
+                // ReDoS via matches operator
+                "'aaaaaaaaaaaaaaaaaaaaaaaaaaaa!' matches '(a+)+$'",
+                // Inline collection / selection / projection / power DoS
+                "{1, 2, 3}[0] == 1",
+                "{a: 1}['a'] == 1",
+                "http_1.body.items.?[price > 10]",
+                "http_1.body.items.![name]",
+                "2 ^ 30 > 0",
+                // Broken double-placeholder wrapper must not silently corrupt expression
+                "{{http_1.status}} == {{trigger.body.threshold}}"
         );
 
         for (String attack : attacks) {
             assertThatThrownBy(() -> evaluator.evaluateBoolean(attack, sampleContext))
-                    .as("Attack payload must be blocked: " + attack)
+                    .as("Attack or disallowed payload must be blocked: " + attack)
                     .isInstanceOf(BusinessException.class);
         }
     }
 
     @Test
-    void sandboxBlocksOversizedExpression() {
+    void astSandboxEnforcesLengthAndNodeCountBoundsAndSyntaxValidation() {
         String huge = "1 == 1 && ".repeat(70) + "true";
-        assertThatThrownBy(() -> evaluator.evaluateBoolean(huge, sampleContext))
+        assertThatThrownBy(() -> evaluator.validateSyntax(huge))
                 .isInstanceOf(BusinessException.class)
                 .hasMessageContaining("max length");
+
+        assertThatThrownBy(() -> evaluator.validateSyntax("http_1.status === 200"))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("syntax error");
+
+        evaluator.validateSyntax("http_1.status == 200 && trigger.body.threshold >= 10");
     }
 }
