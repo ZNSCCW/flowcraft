@@ -1,6 +1,7 @@
 package com.flowcraft.module.execution;
 
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.flowcraft.common.BusinessException;
 import com.flowcraft.common.ErrorCode;
@@ -42,6 +43,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.when;
 
@@ -84,6 +86,7 @@ class WorkflowResumeTest {
 
     @BeforeEach
     void setUp() {
+        InMemoryWrapperUpdater.ensureInitialized();
         execStore = new LinkedHashMap<>();
         nodesByExec = new LinkedHashMap<>();
         nodeById = new LinkedHashMap<>();
@@ -100,14 +103,8 @@ class WorkflowResumeTest {
             nodesByExec.put(row.getId(), new ArrayList<>());
             return 1;
         });
-        lenient().when(executionMapper.updateById(any(WfExecution.class))).thenAnswer(inv -> {
-            WfExecution patch = inv.getArgument(0);
-            WfExecution existing = execStore.get(patch.getId());
-            if (patch.getStatus() != null) existing.setStatus(patch.getStatus());
-            if (patch.getErrorMessage() != null) existing.setErrorMessage(patch.getErrorMessage());
-            if (patch.getStartedAt() != null) existing.setStartedAt(patch.getStartedAt());
-            if (patch.getFinishedAt() != null) existing.setFinishedAt(patch.getFinishedAt());
-            if (patch.getDurationMs() != null) existing.setDurationMs(patch.getDurationMs());
+        lenient().when(executionMapper.update(isNull(), any(LambdaUpdateWrapper.class))).thenAnswer(inv -> {
+            InMemoryWrapperUpdater.applyToExecution(execStore, inv.getArgument(1));
             return 1;
         });
         lenient().when(executionMapper.selectById(any(Long.class))).thenAnswer(inv -> execStore.get(inv.getArgument(0)));
@@ -119,18 +116,8 @@ class WorkflowResumeTest {
             nodesByExec.computeIfAbsent(row.getExecutionId(), k -> new ArrayList<>()).add(row);
             return 1;
         });
-        lenient().when(nodeExecutionMapper.updateById(any(WfNodeExecution.class))).thenAnswer(inv -> {
-            WfNodeExecution patch = inv.getArgument(0);
-            WfNodeExecution existing = nodeById.get(patch.getId());
-            if (patch.getStatus() != null) existing.setStatus(patch.getStatus());
-            if (patch.getAttemptCount() != null) existing.setAttemptCount(patch.getAttemptCount());
-            if (patch.getReused() != null) existing.setReused(patch.getReused());
-            if (patch.getInputJson() != null) existing.setInputJson(patch.getInputJson());
-            if (patch.getOutputJson() != null) existing.setOutputJson(patch.getOutputJson());
-            if (patch.getErrorMessage() != null) existing.setErrorMessage(patch.getErrorMessage());
-            if (patch.getStartedAt() != null) existing.setStartedAt(patch.getStartedAt());
-            if (patch.getFinishedAt() != null) existing.setFinishedAt(patch.getFinishedAt());
-            if (patch.getDurationMs() != null) existing.setDurationMs(patch.getDurationMs());
+        lenient().when(nodeExecutionMapper.update(isNull(), any(LambdaUpdateWrapper.class))).thenAnswer(inv -> {
+            InMemoryWrapperUpdater.applyToNodeExecution(nodeById, inv.getArgument(1));
             return 1;
         });
         lenient().when(nodeExecutionMapper.selectList(any())).thenAnswer(inv -> {

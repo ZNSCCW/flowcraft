@@ -144,7 +144,7 @@ class NodeRetryAndTimeoutTest {
         assertThat(retryEvents.get()).isEqualTo(2);
         assertThat(res.nodeRecords().get("bad_http").status()).isEqualTo(NodeStatus.FAILED);
         assertThat(res.nodeRecords().get("bad_http").attemptCount()).isEqualTo(3);
-        assertThat(res.nodeRecords()).doesNotContainKey("downstream");
+        assertThat(res.nodeRecords().get("downstream").status()).isEqualTo(NodeStatus.SKIPPED);
     }
 
     @Test
@@ -237,6 +237,48 @@ class NodeRetryAndTimeoutTest {
         assertThat(retryErrors).hasSize(1);
         assertThat(retryErrors.getFirst()).contains("timed out after 120ms");
         assertThat(res.durationMs()).isLessThan(1_000L);
+    }
+
+    @Test
+    void uninterruptibleHungNodeDoesNotBlockSchedulerReturn() {
+        NodeExecutor uninterruptible = new NodeExecutor() {
+            @Override
+            public NodeType supportedType() {
+                return NodeType.HTTP_REQUEST;
+            }
+
+            @Override
+            public NodeExecutionResult execute(NodeExecutionContext ctx) {
+                long deadline = System.nanoTime() + 700_000_000L;
+                while (System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(50L);
+                    } catch (InterruptedException ignored) {
+                        // Deliberately swallow interrupt to simulate non-interruptible CPU work
+                    }
+                }
+                return NodeExecutionResult.of(Map.of("tooLate", true));
+            }
+        };
+
+        DagScheduler scheduler = new DagScheduler(
+                new NodeExecutorRegistry(List.of(new ManualTriggerExecutor(), uninterruptible)),
+                templateResolver
+        );
+        CompiledDag dag = parser.compile(new GraphDefinition(
+                List.of(
+                        node("start", NodeType.MANUAL_TRIGGER, Map.of()),
+                        node("hung_node", NodeType.HTTP_REQUEST, Map.of("nodeTimeoutMs", 120, "maxRetries", 0))
+                ),
+                List.of(edge("e1", "start", "hung_node"))
+        ));
+
+        DagExecutionResult res = scheduler.execute(5L, dag, Map.of());
+
+        assertThat(res.status()).isEqualTo(ExecutionStatus.FAILED);
+        assertThat(res.errorMessage()).contains("timed out after 120ms");
+        // Must return promptly instead of hanging for 700ms in ExecutorService.close()
+        assertThat(res.durationMs()).isLessThan(400L);
     }
 
     private NodeDef node(String id, NodeType type, Map<String, Object> config) {

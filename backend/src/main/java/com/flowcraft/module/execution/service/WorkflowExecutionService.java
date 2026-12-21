@@ -1,10 +1,12 @@
 package com.flowcraft.module.execution.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.flowcraft.common.BusinessException;
 import com.flowcraft.common.ErrorCode;
+import com.flowcraft.common.SensitiveDataMasker;
 import com.flowcraft.engine.executor.NodeExecutionResult;
 import com.flowcraft.engine.executor.NodeExecutor;
 import com.flowcraft.engine.executor.NodeExecutorRegistry;
@@ -197,13 +199,13 @@ public class WorkflowExecutionService {
             public void onNodeStarting(NodeDef node, int attempt, Map<String, Object> resolvedInput) {
                 Long rowId = nodeRowIds.get(node.id());
                 if (rowId != null) {
-                    WfNodeExecution patch = new WfNodeExecution();
-                    patch.setId(rowId);
-                    patch.setStatus(NodeStatus.RUNNING.name());
-                    patch.setAttemptCount(attempt);
-                    patch.setInputJson(toJson(resolvedInput));
-                    patch.setStartedAt(LocalDateTime.now());
-                    nodeExecutionMapper.updateById(patch);
+                    Map<String, Object> safeInput = SensitiveDataMasker.maskNodeInput(resolvedInput);
+                    nodeExecutionMapper.update(null, new LambdaUpdateWrapper<WfNodeExecution>()
+                            .eq(WfNodeExecution::getId, rowId)
+                            .set(WfNodeExecution::getStatus, NodeStatus.RUNNING.name())
+                            .set(WfNodeExecution::getAttemptCount, attempt)
+                            .set(WfNodeExecution::getInputJson, toJson(safeInput))
+                            .set(WfNodeExecution::getStartedAt, LocalDateTime.now()));
                 }
                 eventPublisher.publish(ExecutionStreamEvent.nodeStarted(execution.getId(), workflow.getId(), node, attempt));
             }
@@ -212,13 +214,13 @@ public class WorkflowExecutionService {
             public void onNodeRetrying(NodeDef node, int failedAttempt, int maxRetries, long nextBackoffMs, String lastError) {
                 Long rowId = nodeRowIds.get(node.id());
                 if (rowId != null) {
-                    WfNodeExecution patch = new WfNodeExecution();
-                    patch.setId(rowId);
-                    patch.setStatus(NodeStatus.RETRYING.name());
-                    patch.setAttemptCount(failedAttempt);
-                    patch.setErrorMessage("Attempt " + failedAttempt + "/" + (maxRetries + 1)
-                            + " failed (" + lastError + "), retrying in " + nextBackoffMs + "ms");
-                    nodeExecutionMapper.updateById(patch);
+                    String retryMsg = "Attempt " + failedAttempt + "/" + (maxRetries + 1)
+                            + " failed (" + lastError + "), retrying in " + nextBackoffMs + "ms";
+                    nodeExecutionMapper.update(null, new LambdaUpdateWrapper<WfNodeExecution>()
+                            .eq(WfNodeExecution::getId, rowId)
+                            .set(WfNodeExecution::getStatus, NodeStatus.RETRYING.name())
+                            .set(WfNodeExecution::getAttemptCount, failedAttempt)
+                            .set(WfNodeExecution::getErrorMessage, retryMsg));
                 }
                 eventPublisher.publish(ExecutionStreamEvent.nodeRetrying(
                         execution.getId(), workflow.getId(), node, failedAttempt, maxRetries, nextBackoffMs, lastError));
@@ -246,23 +248,36 @@ public class WorkflowExecutionService {
             }
         };
 
-        DagExecutionResult result = dagScheduler.execute(
-                execution.getId(), dag, triggerPayload, reusedResults, persistenceListener
-        );
+        try {
+            DagExecutionResult result = dagScheduler.execute(
+                    execution.getId(), dag, triggerPayload, reusedResults, persistenceListener
+            );
 
-        WfExecution finishPatch = new WfExecution();
-        finishPatch.setId(execution.getId());
-        finishPatch.setStatus(result.status().name());
-        finishPatch.setErrorMessage(result.errorMessage());
-        finishPatch.setStartedAt(toLocalDateTime(result.startedAt()));
-        finishPatch.setFinishedAt(toLocalDateTime(result.finishedAt()));
-        finishPatch.setDurationMs(result.durationMs());
-        executionMapper.updateById(finishPatch);
+            executionMapper.update(null, new LambdaUpdateWrapper<WfExecution>()
+                    .eq(WfExecution::getId, execution.getId())
+                    .set(WfExecution::getStatus, result.status().name())
+                    .set(WfExecution::getErrorMessage, result.errorMessage())
+                    .set(WfExecution::getStartedAt, toLocalDateTime(result.startedAt()))
+                    .set(WfExecution::getFinishedAt, toLocalDateTime(result.finishedAt()))
+                    .set(WfExecution::getDurationMs, result.durationMs()));
 
-        eventPublisher.publish(ExecutionStreamEvent.executionFinished(
-                execution.getId(), workflow.getId(), result.status(), result.durationMs(), result.errorMessage()));
+            eventPublisher.publish(ExecutionStreamEvent.executionFinished(
+                    execution.getId(), workflow.getId(), result.status(), result.durationMs(), result.errorMessage()));
 
-        return getExecutionDetail(ownerId, execution.getId());
+            return getExecutionDetail(ownerId, execution.getId());
+        } catch (Throwable ex) {
+            String errMsg = (ex.getMessage() != null && !ex.getMessage().isBlank())
+                    ? ex.getMessage()
+                    : ex.getClass().getSimpleName();
+            executionMapper.update(null, new LambdaUpdateWrapper<WfExecution>()
+                    .eq(WfExecution::getId, execution.getId())
+                    .set(WfExecution::getStatus, ExecutionStatus.FAILED.name())
+                    .set(WfExecution::getErrorMessage, "Unexpected execution error: " + errMsg)
+                    .set(WfExecution::getFinishedAt, LocalDateTime.now()));
+            eventPublisher.publish(ExecutionStreamEvent.executionFinished(
+                    execution.getId(), workflow.getId(), ExecutionStatus.FAILED, 0L, errMsg));
+            throw ex;
+        }
     }
 
     private Set<String> collectDownstreamInvalidations(CompiledDag dag, List<String> forceRerunNodeIds) {
@@ -332,18 +347,19 @@ public class WorkflowExecutionService {
         if (rowId == null) {
             return;
         }
-        WfNodeExecution patch = new WfNodeExecution();
-        patch.setId(rowId);
-        patch.setStatus(rec.status().name());
-        patch.setAttemptCount(rec.attemptCount());
-        patch.setReused(rec.reused() ? 1 : 0);
-        patch.setInputJson(toJson(rec.input()));
-        patch.setOutputJson(toJson(rec.output()));
-        patch.setErrorMessage(rec.errorMessage());
-        patch.setStartedAt(toLocalDateTime(rec.startedAt()));
-        patch.setFinishedAt(toLocalDateTime(rec.finishedAt()));
-        patch.setDurationMs(rec.durationMs());
-        nodeExecutionMapper.updateById(patch);
+        Map<String, Object> safeInput = SensitiveDataMasker.maskNodeInput(rec.input());
+        // Use LambdaUpdateWrapper so nullable fields (especially errorMessage cleared after retry success) are explicitly written
+        nodeExecutionMapper.update(null, new LambdaUpdateWrapper<WfNodeExecution>()
+                .eq(WfNodeExecution::getId, rowId)
+                .set(WfNodeExecution::getStatus, rec.status().name())
+                .set(WfNodeExecution::getAttemptCount, rec.attemptCount())
+                .set(WfNodeExecution::getReused, rec.reused() ? 1 : 0)
+                .set(WfNodeExecution::getInputJson, toJson(safeInput))
+                .set(WfNodeExecution::getOutputJson, toJson(rec.output()))
+                .set(WfNodeExecution::getErrorMessage, rec.errorMessage())
+                .set(WfNodeExecution::getStartedAt, toLocalDateTime(rec.startedAt()))
+                .set(WfNodeExecution::getFinishedAt, toLocalDateTime(rec.finishedAt()))
+                .set(WfNodeExecution::getDurationMs, rec.durationMs()));
     }
 
     private CompiledDag compileAndValidateExecutors(String graphJson) {
@@ -405,7 +421,12 @@ public class WorkflowExecutionService {
         try {
             return objectMapper.writeValueAsString(value);
         } catch (Exception ex) {
-            return "{\"_serializationError\":\"" + ex.getMessage() + "\"}";
+            try {
+                String msg = (ex.getMessage() == null) ? ex.getClass().getSimpleName() : ex.getMessage();
+                return objectMapper.writeValueAsString(Map.of("_serializationError", msg));
+            } catch (Exception ignored) {
+                return "{\"_serializationError\":\"serialization failed\"}";
+            }
         }
     }
 

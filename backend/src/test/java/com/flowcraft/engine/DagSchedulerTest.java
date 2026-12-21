@@ -242,7 +242,81 @@ class DagSchedulerTest {
         assertThat(res.status()).isEqualTo(ExecutionStatus.FAILED);
         assertThat(res.errorMessage()).contains("boom").contains("downstream timeout");
         assertThat(res.nodeRecords().get("boom").status()).isEqualTo(NodeStatus.FAILED);
-        assertThat(res.nodeRecords()).doesNotContainKey("after_boom");
+        assertThat(res.nodeRecords().get("after_boom").status()).isEqualTo(NodeStatus.SKIPPED);
+    }
+
+    @Test
+    void cancelsInFlightSiblingAndSurvivesThrowingListener() {
+        AtomicInteger siblingInterrupted = new AtomicInteger(0);
+        NodeExecutor parallelExecutor = new NodeExecutor() {
+            @Override
+            public NodeType supportedType() {
+                return NodeType.HTTP_REQUEST;
+            }
+
+            @Override
+            public NodeExecutionResult execute(NodeExecutionContext ctx) throws Exception {
+                if ("fast_fail".equals(ctx.node().id())) {
+                    Thread.sleep(40);
+                    throw new IllegalStateException("fast branch exploded");
+                }
+                try {
+                    Thread.sleep(2_000);
+                    return NodeExecutionResult.of(Map.of("ok", true));
+                } catch (InterruptedException ex) {
+                    siblingInterrupted.incrementAndGet();
+                    throw ex;
+                }
+            }
+        };
+
+        DagScheduler scheduler = new DagScheduler(
+                new NodeExecutorRegistry(List.of(new ManualTriggerExecutor(), parallelExecutor)),
+                templateResolver
+        );
+        CompiledDag dag = parser.compile(new GraphDefinition(
+                List.of(
+                        node("start", NodeType.MANUAL_TRIGGER, Map.of("defaultPayload", Map.of("env", "staging"))),
+                        node("fast_fail", NodeType.HTTP_REQUEST, Map.of()),
+                        node("slow_sibling", NodeType.HTTP_REQUEST, Map.of()),
+                        node("join_node", NodeType.HTTP_REQUEST, Map.of())
+                ),
+                List.of(
+                        edge("e1", "start", "fast_fail", null),
+                        edge("e2", "start", "slow_sibling", null),
+                        edge("e3", "fast_fail", "join_node", null),
+                        edge("e4", "slow_sibling", "join_node", null)
+                )
+        ));
+
+        ExecutionEventListener throwingListener = new ExecutionEventListener() {
+            @Override
+            public void onNodeStarting(NodeDef node, int attempt, Map<String, Object> resolvedInput) {
+                throw new RuntimeException("simulated DB blip in onNodeStarting");
+            }
+
+            @Override
+            public void onNodeFailed(NodeExecutionRecord record) {
+                throw new RuntimeException("simulated DB blip in onNodeFailed");
+            }
+
+            @Override
+            public void onNodeSkipped(NodeExecutionRecord record) {
+                throw new RuntimeException("simulated DB blip in onNodeSkipped");
+            }
+        };
+
+        DagExecutionResult res = scheduler.execute(31L, dag, Map.of(), Map.of(), throwingListener);
+
+        assertThat(res.status()).isEqualTo(ExecutionStatus.FAILED);
+        assertThat(res.errorMessage()).contains("fast_fail");
+        assertThat(res.durationMs()).isLessThan(1_000L);
+        assertThat(siblingInterrupted.get()).isEqualTo(1);
+        assertThat(res.nodeRecords().get("slow_sibling").status()).isEqualTo(NodeStatus.SKIPPED);
+        assertThat(res.nodeRecords().get("join_node").status()).isEqualTo(NodeStatus.SKIPPED);
+        // Also verify defaultPayload backfilled runtimeVariables.trigger
+        assertThat(res.runtimeVariables().get("trigger")).isInstanceOf(Map.class);
+        assertThat(((Map<?, ?>) res.runtimeVariables().get("trigger")).get("env")).isEqualTo("staging");
     }
 
     @Test
