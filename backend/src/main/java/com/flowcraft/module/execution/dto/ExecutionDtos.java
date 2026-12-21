@@ -37,6 +37,7 @@ public final class ExecutionDtos {
             String status,
             Integer attemptCount,
             Boolean reused,
+            String selectedHandle,
             Object input,
             Object output,
             String errorMessage,

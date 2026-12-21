@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import com.flowcraft.common.BusinessException;
 import com.flowcraft.common.ErrorCode;
 import com.flowcraft.common.SensitiveDataMasker;
@@ -36,12 +37,16 @@ import com.flowcraft.module.workflow.mapper.WfWorkflowMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayDeque;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +62,7 @@ public class WorkflowExecutionService {
     private final NodeExecutorRegistry executorRegistry;
     private final DagScheduler dagScheduler;
     private final ObjectMapper objectMapper;
+    private final ObjectMapper canonicalMapper;
     private final ExecutionEventPublisher eventPublisher;
 
     public WorkflowExecutionService(WfWorkflowMapper workflowMapper,
@@ -86,6 +92,7 @@ public class WorkflowExecutionService {
         this.executorRegistry = executorRegistry;
         this.dagScheduler = dagScheduler;
         this.objectMapper = objectMapper;
+        this.canonicalMapper = objectMapper.copy().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
         this.eventPublisher = (eventPublisher == null) ? ExecutionEventPublisher.NOOP : eventPublisher;
     }
 
@@ -126,35 +133,73 @@ public class WorkflowExecutionService {
         }
 
         WfWorkflow workflow = requireOwnedWorkflow(ownerId, parent.getWorkflowId());
-        CompiledDag dag = compileAndValidateExecutors(workflow.getDraftGraphJson());
+        String currentGraphJson = workflow.getDraftGraphJson();
+        CompiledDag dag = compileAndValidateExecutors(currentGraphJson);
 
         Map<String, Object> effectivePayload = (overrideTriggerPayload != null)
                 ? overrideTriggerPayload
                 : fromJsonToMap(parent.getTriggerPayload());
 
-        Set<String> invalidatedIds = collectDownstreamInvalidations(dag, forceRerunNodeIds);
         List<WfNodeExecution> parentNodes = nodeExecutionMapper.selectList(new LambdaQueryWrapper<WfNodeExecution>()
                 .eq(WfNodeExecution::getExecutionId, parentExecutionId)
                 .orderByAsc(WfNodeExecution::getId));
+        Map<String, WfNodeExecution> parentByNodeId = new LinkedHashMap<>();
+        for (WfNodeExecution prev : parentNodes) {
+            parentByNodeId.put(prev.getNodeId(), prev);
+        }
+
+        // Build complete invalidation seed set:
+        // 1) Explicit forceRerunNodeIds
+        // 2) All trigger nodes when overrideTriggerPayload is provided (prevents {{trigger.*}} vs {{trigger_1.*}} split)
+        // 3) Any node missing in parent, non-SUCCESS in parent, or whose type/config/incoming-edges fingerprint changed
+        Set<String> invalidationSeeds = new HashSet<>();
+        if (forceRerunNodeIds != null) {
+            for (String id : forceRerunNodeIds) {
+                if (id != null && dag.nodesById().containsKey(id)) {
+                    invalidationSeeds.add(id);
+                }
+            }
+        }
+        for (NodeDef currentNode : dag.nodesById().values()) {
+            String nodeId = currentNode.id();
+            if (overrideTriggerPayload != null && currentNode.type().isTrigger()) {
+                invalidationSeeds.add(nodeId);
+                continue;
+            }
+            WfNodeExecution prev = parentByNodeId.get(nodeId);
+            if (prev == null || !NodeStatus.SUCCESS.name().equals(prev.getStatus())) {
+                invalidationSeeds.add(nodeId);
+                continue;
+            }
+            if (!currentNode.type().name().equals(prev.getNodeType())) {
+                invalidationSeeds.add(nodeId);
+                continue;
+            }
+            String currentHash = computeNodeFingerprint(dag, currentNode);
+            if (prev.getConfigHash() != null && !prev.getConfigHash().equals(currentHash)) {
+                invalidationSeeds.add(nodeId);
+            }
+        }
+
+        Set<String> allInvalidated = expandDownstreamInvalidations(dag, invalidationSeeds);
 
         Map<String, NodeExecutionResult> reusedResults = new LinkedHashMap<>();
         for (WfNodeExecution prev : parentNodes) {
+            String nodeId = prev.getNodeId();
+            if (allInvalidated.contains(nodeId) || !dag.nodesById().containsKey(nodeId)) {
+                continue;
+            }
             if (!NodeStatus.SUCCESS.name().equals(prev.getStatus())) {
                 continue;
             }
-            if (invalidatedIds.contains(prev.getNodeId())) {
-                continue;
-            }
-            NodeDef currentNode = dag.getNode(prev.getNodeId());
-            if (currentNode == null || !currentNode.type().name().equals(prev.getNodeType())) {
-                continue;
-            }
+            NodeDef currentNode = dag.getNode(nodeId);
             Map<String, Object> prevOutput = fromJsonToMap(prev.getOutputJson());
-            String selectedHandle = null;
-            if (currentNode.type() == NodeType.CONDITION_IF && prevOutput.get("branch") != null) {
+            String selectedHandle = prev.getSelectedHandle();
+            if (selectedHandle == null && currentNode.type() == NodeType.CONDITION_IF && prevOutput.get("branch") != null) {
+                // Backward compatibility for pre-V2 execution snapshots
                 selectedHandle = String.valueOf(prevOutput.get("branch"));
             }
-            reusedResults.put(prev.getNodeId(), new NodeExecutionResult(prevOutput, selectedHandle));
+            reusedResults.put(nodeId, new NodeExecutionResult(prevOutput, selectedHandle));
         }
 
         return runCompiledDag(ownerId, workflow, dag, "RESUME", parent.getId(), effectivePayload, reusedResults);
@@ -175,6 +220,7 @@ public class WorkflowExecutionService {
         execution.setParentExecutionId(parentExecutionId);
         execution.setStatus(ExecutionStatus.RUNNING.name());
         execution.setTriggerPayload(toJson(triggerPayload));
+        execution.setGraphJson(workflow.getDraftGraphJson());
         execution.setStartedAt(LocalDateTime.now());
         executionMapper.insert(execution);
         eventPublisher.publish(ExecutionStreamEvent.executionStarted(execution.getId(), workflow.getId(), triggerType));
@@ -187,6 +233,7 @@ public class WorkflowExecutionService {
             nodeRow.setNodeId(node.id());
             nodeRow.setNodeName(node.label());
             nodeRow.setNodeType(node.type().name());
+            nodeRow.setConfigHash(computeNodeFingerprint(dag, node));
             nodeRow.setStatus(NodeStatus.PENDING.name());
             nodeRow.setAttemptCount(0);
             nodeRow.setReused(0);
@@ -280,17 +327,12 @@ public class WorkflowExecutionService {
         }
     }
 
-    private Set<String> collectDownstreamInvalidations(CompiledDag dag, List<String> forceRerunNodeIds) {
-        if (forceRerunNodeIds == null || forceRerunNodeIds.isEmpty()) {
+    private Set<String> expandDownstreamInvalidations(CompiledDag dag, Set<String> seedNodeIds) {
+        if (seedNodeIds == null || seedNodeIds.isEmpty()) {
             return Set.of();
         }
-        Set<String> invalidated = new HashSet<>();
-        Deque<String> queue = new ArrayDeque<>();
-        for (String nodeId : forceRerunNodeIds) {
-            if (nodeId != null && dag.nodesById().containsKey(nodeId) && invalidated.add(nodeId)) {
-                queue.addLast(nodeId);
-            }
-        }
+        Set<String> invalidated = new HashSet<>(seedNodeIds);
+        Deque<String> queue = new ArrayDeque<>(seedNodeIds);
         while (!queue.isEmpty()) {
             String current = queue.removeFirst();
             for (EdgeDef edge : dag.getOutgoing(current)) {
@@ -300,6 +342,29 @@ public class WorkflowExecutionService {
             }
         }
         return invalidated;
+    }
+
+    /**
+     * Computes a deterministic SHA-256 fingerprint covering node type, sorted config JSON,
+     * and sorted incoming topology edges so any upstream rewiring or config edit invalidates cached snapshots.
+     */
+    private String computeNodeFingerprint(CompiledDag dag, NodeDef node) {
+        try {
+            List<String> incomingSigs = dag.getIncoming(node.id()).stream()
+                    .map(e -> e.source() + "#" + String.valueOf(e.sourceHandle()) + "->" + String.valueOf(e.targetHandle()))
+                    .sorted(Comparator.naturalOrder())
+                    .toList();
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("type", node.type().name());
+            payload.put("config", node.config());
+            payload.put("incoming", incomingSigs);
+            byte[] jsonBytes = canonicalMapper.writeValueAsBytes(payload);
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(jsonBytes);
+            return HexFormat.of().formatHex(digest);
+        } catch (Exception ex) {
+            return HexFormat.of().formatHex(
+                    (node.type().name() + ":" + node.config().hashCode()).getBytes(StandardCharsets.UTF_8));
+        }
     }
 
     public List<ExecutionSummaryDto> listByWorkflow(Long ownerId, Long workflowId, int limit) {
@@ -354,6 +419,7 @@ public class WorkflowExecutionService {
                 .set(WfNodeExecution::getStatus, rec.status().name())
                 .set(WfNodeExecution::getAttemptCount, rec.attemptCount())
                 .set(WfNodeExecution::getReused, rec.reused() ? 1 : 0)
+                .set(WfNodeExecution::getSelectedHandle, rec.selectedHandle())
                 .set(WfNodeExecution::getInputJson, toJson(safeInput))
                 .set(WfNodeExecution::getOutputJson, toJson(rec.output()))
                 .set(WfNodeExecution::getErrorMessage, rec.errorMessage())
@@ -405,6 +471,7 @@ public class WorkflowExecutionService {
                 row.getStatus(),
                 row.getAttemptCount(),
                 row.getReused() != null && row.getReused() == 1,
+                row.getSelectedHandle(),
                 fromJson(row.getInputJson()),
                 fromJson(row.getOutputJson()),
                 row.getErrorMessage(),

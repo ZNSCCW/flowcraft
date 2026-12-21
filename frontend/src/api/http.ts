@@ -28,9 +28,13 @@ http.interceptors.response.use(
     const status = error.response?.status
     const msg = error.response?.data?.message || error.message || '网络异常'
     if (status === 401) {
-      localStorage.removeItem('flowcraft_token')
-      localStorage.removeItem('flowcraft_user')
-      if (window.location.pathname !== '/login') {
+      const isAuthRequest = typeof error.config?.url === 'string' && error.config.url.includes('/auth/')
+      if (isAuthRequest || window.location.pathname === '/login') {
+        ElMessage.error(msg)
+      } else {
+        localStorage.removeItem('flowcraft_token')
+        localStorage.removeItem('flowcraft_user')
+        ElMessage.error('登录状态已过期，请重新登录')
         window.location.href = '/login'
       }
     } else {

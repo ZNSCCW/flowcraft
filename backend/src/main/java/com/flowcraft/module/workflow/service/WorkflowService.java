@@ -18,6 +18,7 @@ import java.util.UUID;
 @Service
 public class WorkflowService {
 
+    private static final int MAX_GRAPH_JSON_BYTES = 512 * 1024;
     private static final String DEFAULT_EMPTY_GRAPH =
             "{\"nodes\":[{\"id\":\"trigger_1\",\"type\":\"MANUAL_TRIGGER\",\"label\":\"手动触发\",\"position\":{\"x\":120,\"y\":180},\"config\":{}}],\"edges\":[]}";
 
@@ -84,6 +85,10 @@ public class WorkflowService {
     }
 
     private String validateJson(String raw) {
+        if (raw.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_GRAPH_JSON_BYTES) {
+            throw new BusinessException(ErrorCode.WORKFLOW_INVALID_GRAPH,
+                    "Draft graph JSON exceeds max size of " + (MAX_GRAPH_JSON_BYTES / 1024) + " KB");
+        }
         try {
             objectMapper.readTree(raw);
             return raw;

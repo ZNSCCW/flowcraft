@@ -59,6 +59,7 @@ final class InMemoryWrapperUpdater {
         if (sets.containsKey("status")) row.setStatus((String) sets.get("status"));
         if (sets.containsKey("attempt_count")) row.setAttemptCount((Integer) sets.get("attempt_count"));
         if (sets.containsKey("reused")) row.setReused((Integer) sets.get("reused"));
+        if (sets.containsKey("selected_handle")) row.setSelectedHandle((String) sets.get("selected_handle"));
         if (sets.containsKey("input_json")) row.setInputJson((String) sets.get("input_json"));
         if (sets.containsKey("output_json")) row.setOutputJson((String) sets.get("output_json"));
         if (sets.containsKey("error_message")) row.setErrorMessage((String) sets.get("error_message"));

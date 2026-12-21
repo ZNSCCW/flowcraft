@@ -47,9 +47,13 @@ async function handleCreate() {
 }
 
 async function handleDelete(item: WorkflowSummary) {
-  await ElMessageBox.confirm(`确认删除工作流「${item.name}」吗？`, '删除确认', {
-    type: 'warning'
-  })
+  try {
+    await ElMessageBox.confirm(`确认删除工作流「${item.name}」吗？`, '删除确认', {
+      type: 'warning'
+    })
+  } catch {
+    return
+  }
   await deleteWorkflowApi(item.id)
   ElMessage.success('已删除')
   await loadList()

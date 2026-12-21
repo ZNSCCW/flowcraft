@@ -15,9 +15,11 @@ public class WfNodeExecution {
     private String nodeId;
     private String nodeName;
     private String nodeType;
+    private String configHash;
     private String status;
     private Integer attemptCount;
     private Integer reused;
+    private String selectedHandle;
     private String inputJson;
     private String outputJson;
     private String errorMessage;
@@ -66,6 +68,14 @@ public class WfNodeExecution {
         this.nodeType = nodeType;
     }
 
+    public String getConfigHash() {
+        return configHash;
+    }
+
+    public void setConfigHash(String configHash) {
+        this.configHash = configHash;
+    }
+
     public String getStatus() {
         return status;
     }
@@ -88,6 +98,14 @@ public class WfNodeExecution {
 
     public void setReused(Integer reused) {
         this.reused = reused;
+    }
+
+    public String getSelectedHandle() {
+        return selectedHandle;
+    }
+
+    public void setSelectedHandle(String selectedHandle) {
+        this.selectedHandle = selectedHandle;
     }
 
     public String getInputJson() {

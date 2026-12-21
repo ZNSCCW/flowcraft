@@ -12,6 +12,7 @@ import com.flowcraft.module.auth.dto.AuthDtos.RegisterRequest;
 import com.flowcraft.module.auth.dto.AuthDtos.UserProfile;
 import com.flowcraft.module.auth.entity.SysUser;
 import com.flowcraft.module.auth.mapper.SysUserMapper;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
@@ -49,7 +50,11 @@ public class AuthService {
                 : req.nickname().trim());
         user.setRole("USER");
         user.setStatus(1);
-        sysUserMapper.insert(user);
+        try {
+            sysUserMapper.insert(user);
+        } catch (DuplicateKeyException ex) {
+            throw new BusinessException(ErrorCode.CONFLICT, "Username already exists");
+        }
 
         return buildAuthResponse(user);
     }

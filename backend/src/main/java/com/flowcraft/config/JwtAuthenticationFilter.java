@@ -43,10 +43,16 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         if (header != null && header.startsWith("Bearer ")) {
             return header.substring(7).trim();
         }
-        // Fallback for SSE EventSource which cannot attach custom headers easily
-        String queryToken = request.getParameter("token");
-        if (queryToken != null && !queryToken.isBlank()) {
-            return queryToken.trim();
+        // Only permit query-string token on SSE stream endpoints where browser EventSource cannot set headers
+        String uri = request.getRequestURI();
+        if ("GET".equalsIgnoreCase(request.getMethod())
+                && uri != null
+                && uri.startsWith("/api/v1/executions/")
+                && uri.endsWith("/stream")) {
+            String queryToken = request.getParameter("token");
+            if (queryToken != null && !queryToken.isBlank()) {
+                return queryToken.trim();
+            }
         }
         return null;
     }

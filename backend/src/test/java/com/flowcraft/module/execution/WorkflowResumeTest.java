@@ -243,6 +243,52 @@ class WorkflowResumeTest {
                 .isEqualTo(ErrorCode.FORBIDDEN);
     }
 
+    @Test
+    void overrideTriggerPayloadInvalidatesTriggerAndDownstreamPreventingStateSplit() {
+        when(workflowMapper.selectById(10L)).thenReturn(workflow(10L, 1L, BRANCH_GRAPH));
+
+        ExecutionDetailDto firstRun = service.dryRunDraft(1L, 10L, Map.of("score", 88));
+        assertThat(firstRun.status()).isEqualTo("FAILED");
+
+        // Override trigger score to 30 (< 60) -> trigger + step_fetch + check_if must all re-run and route to false_branch
+        ExecutionDetailDto resumed = service.resumeExecution(1L, firstRun.id(), Map.of("score", 30), null);
+
+        assertThat(resumed.status()).isEqualTo("SUCCESS");
+        Map<String, NodeExecutionSnapshotDto> byNode = indexByNode(resumed);
+        assertThat(byNode.get("start").reused()).isFalse();
+        assertThat(byNode.get("step_fetch").reused()).isFalse();
+        assertThat(byNode.get("check_if").reused()).isFalse();
+        assertThat(byNode.get("check_if").selectedHandle()).isEqualTo("false");
+        assertThat(byNode.get("false_branch").status()).isEqualTo("SUCCESS");
+        assertThat(byNode.get("flaky_step").status()).isEqualTo("SKIPPED");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void editingUpstreamNodeConfigInvalidatesItsFingerprintAndDownstreamOnly() {
+        WfWorkflow wf = workflow(10L, 1L, BRANCH_GRAPH);
+        when(workflowMapper.selectById(10L)).thenReturn(wf);
+
+        ExecutionDetailDto firstRun = service.dryRunDraft(1L, 10L, Map.of("score", 88));
+        assertThat(firstRun.status()).isEqualTo("FAILED");
+
+        // User edits step_fetch config ("fetch" -> "fetch_v2") and fixes flaky_step
+        wf.setDraftGraphJson(BRANCH_GRAPH.replace("\"tag\":\"fetch\"", "\"tag\":\"fetch_v2\""));
+        failFlakyNode.set(false);
+
+        ExecutionDetailDto resumed = service.resumeExecution(1L, firstRun.id(), null, null);
+
+        assertThat(resumed.status()).isEqualTo("SUCCESS");
+        Map<String, NodeExecutionSnapshotDto> byNode = indexByNode(resumed);
+        // start remained untouched -> reused; step_fetch config changed -> re-executed + cascaded to check_if
+        assertThat(byNode.get("start").reused()).isTrue();
+        assertThat(byNode.get("step_fetch").reused()).isFalse();
+        assertThat(byNode.get("check_if").reused()).isFalse();
+        assertThat(byNode.get("flaky_step").reused()).isFalse();
+        Map<String, Object> finalOut = (Map<String, Object>) byNode.get("final_step").output();
+        assertThat(finalOut).containsEntry("from", "ok:flaky_step:fetch_v2");
+    }
+
     private Map<String, NodeExecutionSnapshotDto> indexByNode(ExecutionDetailDto detail) {
         Map<String, NodeExecutionSnapshotDto> map = new LinkedHashMap<>();
         detail.nodes().forEach(n -> map.put(n.nodeId(), n));

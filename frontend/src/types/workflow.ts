@@ -93,6 +93,7 @@ export interface NodeExecutionSnapshot {
   status: NodeRunStatus
   attemptCount: number
   reused: boolean
+  selectedHandle?: string | null
   input: unknown
   output: unknown
   errorMessage: string | null

@@ -3,16 +3,30 @@ package com.flowcraft;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.flowcraft.common.AesGcmCryptoUtil;
 import com.flowcraft.config.FlowCraftProperties;
+import com.flowcraft.config.JwtAuthenticationFilter;
 import com.flowcraft.config.JwtTokenProvider;
+import com.flowcraft.config.SecuritySecretGuard;
 import com.flowcraft.config.SecurityUser;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.env.MockEnvironment;
+import org.springframework.mock.web.MockFilterChain;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.util.Base64;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class FlowCraftSecurityUnitTest {
+
+    @AfterEach
+    void clearSecurityContext() {
+        SecurityContextHolder.clearContext();
+    }
 
     @Test
     void jwtRoundTripAndTamperRejection() {
@@ -56,5 +70,48 @@ class FlowCraftSecurityUnitTest {
         String encrypted = AesGcmCryptoUtil.encrypt(secret, keyB64);
         assertThat(encrypted).isNotEqualTo(secret);
         assertThat(AesGcmCryptoUtil.decrypt(encrypted, keyB64)).isEqualTo(secret);
+    }
+
+    @Test
+    void queryTokenOnlyAcceptedOnSseStreamEndpoint() throws Exception {
+        FlowCraftProperties props = new FlowCraftProperties();
+        props.getJwt().setSecret("UnitTestSecretKeyWithMoreThanThirtyTwoBytes!!");
+        props.getJwt().setExpirationSeconds(3600);
+        JwtTokenProvider provider = new JwtTokenProvider(props, new ObjectMapper());
+        JwtAuthenticationFilter filter = new JwtAuthenticationFilter(provider);
+        String token = provider.createToken(new SecurityUser(9L, "carol", "USER"));
+
+        // Normal REST endpoint must ignore ?token=
+        MockHttpServletRequest normalReq = new MockHttpServletRequest("GET", "/api/v1/workflows");
+        normalReq.setParameter("token", token);
+        filter.doFilter(normalReq, new MockHttpServletResponse(), new MockFilterChain());
+        assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
+
+        // SSE stream endpoint accepts ?token=
+        MockHttpServletRequest sseReq = new MockHttpServletRequest("GET", "/api/v1/executions/101/stream");
+        sseReq.setParameter("token", token);
+        filter.doFilter(sseReq, new MockHttpServletResponse(), new MockFilterChain());
+        assertThat(SecurityContextHolder.getContext().getAuthentication()).isNotNull();
+        assertThat(((SecurityUser) SecurityContextHolder.getContext().getAuthentication().getPrincipal()).userId())
+                .isEqualTo(9L);
+    }
+
+    @Test
+    void secretGuardBlocksDefaultSecretsInProdAndAllowsStrongSecrets() {
+        FlowCraftProperties weakProps = new FlowCraftProperties();
+        weakProps.getJwt().setSecret("FlowCraftDevJwtSecretKeyMustBeAtLeast32BytesLong2026!");
+        weakProps.getCredential().setAesKey("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=");
+
+        MockEnvironment prodEnv = new MockEnvironment();
+        prodEnv.setActiveProfiles("prod");
+        assertThatThrownBy(() -> new SecuritySecretGuard(weakProps, prodEnv).verifySecrets())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Refusing to start");
+
+        FlowCraftProperties strongProps = new FlowCraftProperties();
+        strongProps.getJwt().setSecret("ProductionStrongRandomJwtSecretValue2026_99887766!!");
+        strongProps.getCredential().setAesKey(
+                Base64.getEncoder().encodeToString("prod-aes-256-secret-key-32-bytes".getBytes()));
+        new SecuritySecretGuard(strongProps, prodEnv).verifySecrets();
     }
 }

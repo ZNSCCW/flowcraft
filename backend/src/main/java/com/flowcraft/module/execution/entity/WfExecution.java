@@ -18,6 +18,7 @@ public class WfExecution {
     private Long parentExecutionId;
     private String status;
     private String triggerPayload;
+    private String graphJson;
     private String errorMessage;
     private LocalDateTime startedAt;
     private LocalDateTime finishedAt;
@@ -86,6 +87,14 @@ public class WfExecution {
 
     public void setTriggerPayload(String triggerPayload) {
         this.triggerPayload = triggerPayload;
+    }
+
+    public String getGraphJson() {
+        return graphJson;
+    }
+
+    public void setGraphJson(String graphJson) {
+        this.graphJson = graphJson;
     }
 
     public String getErrorMessage() {
