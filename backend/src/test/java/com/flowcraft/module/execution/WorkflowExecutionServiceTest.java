@@ -14,6 +14,8 @@ import com.flowcraft.module.execution.dto.ExecutionDtos.ExecutionDetailDto;
 import com.flowcraft.module.execution.dto.ExecutionDtos.ValidateGraphResponse;
 import com.flowcraft.module.execution.entity.WfExecution;
 import com.flowcraft.module.execution.entity.WfNodeExecution;
+import com.flowcraft.module.execution.event.ExecutionEventPublisher;
+import com.flowcraft.module.execution.event.ExecutionStreamEvent;
 import com.flowcraft.module.execution.mapper.WfExecutionMapper;
 import com.flowcraft.module.execution.mapper.WfNodeExecutionMapper;
 import com.flowcraft.module.execution.service.WorkflowExecutionService;
@@ -28,7 +30,9 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -46,6 +50,7 @@ class WorkflowExecutionServiceTest {
     private WfNodeExecutionMapper nodeExecutionMapper;
 
     private WorkflowExecutionService service;
+    private List<ExecutionStreamEvent> publishedEvents;
 
     private static final String SAMPLE_GRAPH = """
             {
@@ -74,9 +79,21 @@ class WorkflowExecutionServiceTest {
                 new ConditionIfExecutor(evaluator)
         ));
         DagScheduler scheduler = new DagScheduler(registry, templateResolver);
+        publishedEvents = new CopyOnWriteArrayList<>();
+        ExecutionEventPublisher collector = new ExecutionEventPublisher() {
+            @Override
+            public void publish(ExecutionStreamEvent event) {
+                publishedEvents.add(event);
+            }
+
+            @Override
+            public AutoCloseable subscribe(Long executionId, Consumer<ExecutionStreamEvent> listener) {
+                return () -> {};
+            }
+        };
         service = new WorkflowExecutionService(
                 workflowMapper, executionMapper, nodeExecutionMapper,
-                dagParser, registry, scheduler, mapper
+                dagParser, registry, scheduler, mapper, collector
         );
     }
 
@@ -156,6 +173,11 @@ class WorkflowExecutionServiceTest {
                 .containsEntry("check", "SUCCESS")
                 .containsEntry("high_branch", "SUCCESS")
                 .containsEntry("low_branch", "SKIPPED");
+
+        assertThat(publishedEvents.getFirst().eventType()).isEqualTo("EXECUTION_STARTED");
+        assertThat(publishedEvents.getLast().eventType()).isEqualTo("EXECUTION_FINISHED");
+        assertThat(publishedEvents.stream().map(ExecutionStreamEvent::eventType))
+                .contains("NODE_STARTED", "NODE_COMPLETED", "NODE_SKIPPED");
     }
 
     @Test

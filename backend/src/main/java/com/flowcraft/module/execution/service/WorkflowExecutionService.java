@@ -25,10 +25,13 @@ import com.flowcraft.module.execution.dto.ExecutionDtos.NodeExecutionSnapshotDto
 import com.flowcraft.module.execution.dto.ExecutionDtos.ValidateGraphResponse;
 import com.flowcraft.module.execution.entity.WfExecution;
 import com.flowcraft.module.execution.entity.WfNodeExecution;
+import com.flowcraft.module.execution.event.ExecutionEventPublisher;
+import com.flowcraft.module.execution.event.ExecutionStreamEvent;
 import com.flowcraft.module.execution.mapper.WfExecutionMapper;
 import com.flowcraft.module.execution.mapper.WfNodeExecutionMapper;
 import com.flowcraft.module.workflow.entity.WfWorkflow;
 import com.flowcraft.module.workflow.mapper.WfWorkflowMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -52,6 +55,7 @@ public class WorkflowExecutionService {
     private final NodeExecutorRegistry executorRegistry;
     private final DagScheduler dagScheduler;
     private final ObjectMapper objectMapper;
+    private final ExecutionEventPublisher eventPublisher;
 
     public WorkflowExecutionService(WfWorkflowMapper workflowMapper,
                                     WfExecutionMapper executionMapper,
@@ -60,6 +64,19 @@ public class WorkflowExecutionService {
                                     NodeExecutorRegistry executorRegistry,
                                     DagScheduler dagScheduler,
                                     ObjectMapper objectMapper) {
+        this(workflowMapper, executionMapper, nodeExecutionMapper,
+                dagParser, executorRegistry, dagScheduler, objectMapper, ExecutionEventPublisher.NOOP);
+    }
+
+    @Autowired
+    public WorkflowExecutionService(WfWorkflowMapper workflowMapper,
+                                    WfExecutionMapper executionMapper,
+                                    WfNodeExecutionMapper nodeExecutionMapper,
+                                    DagParser dagParser,
+                                    NodeExecutorRegistry executorRegistry,
+                                    DagScheduler dagScheduler,
+                                    ObjectMapper objectMapper,
+                                    ExecutionEventPublisher eventPublisher) {
         this.workflowMapper = workflowMapper;
         this.executionMapper = executionMapper;
         this.nodeExecutionMapper = nodeExecutionMapper;
@@ -67,6 +84,7 @@ public class WorkflowExecutionService {
         this.executorRegistry = executorRegistry;
         this.dagScheduler = dagScheduler;
         this.objectMapper = objectMapper;
+        this.eventPublisher = (eventPublisher == null) ? ExecutionEventPublisher.NOOP : eventPublisher;
     }
 
     public ValidateGraphResponse validateDraft(Long ownerId, Long workflowId) {
@@ -157,6 +175,7 @@ public class WorkflowExecutionService {
         execution.setTriggerPayload(toJson(triggerPayload));
         execution.setStartedAt(LocalDateTime.now());
         executionMapper.insert(execution);
+        eventPublisher.publish(ExecutionStreamEvent.executionStarted(execution.getId(), workflow.getId(), triggerType));
 
         Map<String, Long> nodeRowIds = new LinkedHashMap<>();
         for (String nodeId : dag.topologicalOrder()) {
@@ -177,46 +196,53 @@ public class WorkflowExecutionService {
             @Override
             public void onNodeStarting(NodeDef node, int attempt, Map<String, Object> resolvedInput) {
                 Long rowId = nodeRowIds.get(node.id());
-                if (rowId == null) {
-                    return;
+                if (rowId != null) {
+                    WfNodeExecution patch = new WfNodeExecution();
+                    patch.setId(rowId);
+                    patch.setStatus(NodeStatus.RUNNING.name());
+                    patch.setAttemptCount(attempt);
+                    patch.setInputJson(toJson(resolvedInput));
+                    patch.setStartedAt(LocalDateTime.now());
+                    nodeExecutionMapper.updateById(patch);
                 }
-                WfNodeExecution patch = new WfNodeExecution();
-                patch.setId(rowId);
-                patch.setStatus(NodeStatus.RUNNING.name());
-                patch.setAttemptCount(attempt);
-                patch.setInputJson(toJson(resolvedInput));
-                patch.setStartedAt(LocalDateTime.now());
-                nodeExecutionMapper.updateById(patch);
+                eventPublisher.publish(ExecutionStreamEvent.nodeStarted(execution.getId(), workflow.getId(), node, attempt));
             }
 
             @Override
             public void onNodeRetrying(NodeDef node, int failedAttempt, int maxRetries, long nextBackoffMs, String lastError) {
                 Long rowId = nodeRowIds.get(node.id());
-                if (rowId == null) {
-                    return;
+                if (rowId != null) {
+                    WfNodeExecution patch = new WfNodeExecution();
+                    patch.setId(rowId);
+                    patch.setStatus(NodeStatus.RETRYING.name());
+                    patch.setAttemptCount(failedAttempt);
+                    patch.setErrorMessage("Attempt " + failedAttempt + "/" + (maxRetries + 1)
+                            + " failed (" + lastError + "), retrying in " + nextBackoffMs + "ms");
+                    nodeExecutionMapper.updateById(patch);
                 }
-                WfNodeExecution patch = new WfNodeExecution();
-                patch.setId(rowId);
-                patch.setStatus(NodeStatus.RETRYING.name());
-                patch.setAttemptCount(failedAttempt);
-                patch.setErrorMessage("Attempt " + failedAttempt + "/" + (maxRetries + 1)
-                        + " failed (" + lastError + "), retrying in " + nextBackoffMs + "ms");
-                nodeExecutionMapper.updateById(patch);
+                eventPublisher.publish(ExecutionStreamEvent.nodeRetrying(
+                        execution.getId(), workflow.getId(), node, failedAttempt, maxRetries, nextBackoffMs, lastError));
             }
 
             @Override
             public void onNodeCompleted(NodeExecutionRecord rec) {
                 updateNodeFinalSnapshot(nodeRowIds.get(rec.nodeId()), rec);
+                eventPublisher.publish(ExecutionStreamEvent.nodeTerminal(
+                        "NODE_COMPLETED", execution.getId(), workflow.getId(), rec));
             }
 
             @Override
             public void onNodeSkipped(NodeExecutionRecord rec) {
                 updateNodeFinalSnapshot(nodeRowIds.get(rec.nodeId()), rec);
+                eventPublisher.publish(ExecutionStreamEvent.nodeTerminal(
+                        "NODE_SKIPPED", execution.getId(), workflow.getId(), rec));
             }
 
             @Override
             public void onNodeFailed(NodeExecutionRecord rec) {
                 updateNodeFinalSnapshot(nodeRowIds.get(rec.nodeId()), rec);
+                eventPublisher.publish(ExecutionStreamEvent.nodeTerminal(
+                        "NODE_FAILED", execution.getId(), workflow.getId(), rec));
             }
         };
 
@@ -232,6 +258,9 @@ public class WorkflowExecutionService {
         finishPatch.setFinishedAt(toLocalDateTime(result.finishedAt()));
         finishPatch.setDurationMs(result.durationMs());
         executionMapper.updateById(finishPatch);
+
+        eventPublisher.publish(ExecutionStreamEvent.executionFinished(
+                execution.getId(), workflow.getId(), result.status(), result.durationMs(), result.errorMessage()));
 
         return getExecutionDetail(ownerId, execution.getId());
     }
