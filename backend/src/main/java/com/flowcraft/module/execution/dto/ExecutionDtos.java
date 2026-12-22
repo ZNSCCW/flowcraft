@@ -20,6 +20,12 @@ public final class ExecutionDtos {
     ) {
     }
 
+    public record StreamTicketResponse(
+            String ticket,
+            long expiresInSeconds
+    ) {
+    }
+
     public record ValidateGraphResponse(
             boolean valid,
             List<String> topologicalOrder,

@@ -7,6 +7,7 @@ import com.flowcraft.config.JwtAuthenticationFilter;
 import com.flowcraft.config.JwtTokenProvider;
 import com.flowcraft.config.SecuritySecretGuard;
 import com.flowcraft.config.SecurityUser;
+import com.flowcraft.config.SseTicketService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.env.MockEnvironment;
@@ -73,24 +74,58 @@ class FlowCraftSecurityUnitTest {
     }
 
     @Test
-    void queryTokenOnlyAcceptedOnSseStreamEndpoint() throws Exception {
+    void sseStreamRequiresShortLivedSingleUseTicketAndRejectsQueryJwt() throws Exception {
         FlowCraftProperties props = new FlowCraftProperties();
         props.getJwt().setSecret("UnitTestSecretKeyWithMoreThanThirtyTwoBytes!!");
         props.getJwt().setExpirationSeconds(3600);
-        JwtTokenProvider provider = new JwtTokenProvider(props, new ObjectMapper());
-        JwtAuthenticationFilter filter = new JwtAuthenticationFilter(provider);
-        String token = provider.createToken(new SecurityUser(9L, "carol", "USER"));
+        ObjectMapper objectMapper = new ObjectMapper();
+        JwtTokenProvider provider = new JwtTokenProvider(props, objectMapper);
+        SseTicketService ticketService = new SseTicketService(null, objectMapper, props);
+        JwtAuthenticationFilter filter = new JwtAuthenticationFilter(provider, ticketService);
 
-        // Normal REST endpoint must ignore ?token=
+        SecurityUser carol = new SecurityUser(9L, "carol", "USER");
+        String jwt = provider.createToken(carol);
+        SseTicketService.IssuedTicket ticket = ticketService.issueTicket(carol, 101L);
+
+        // 1) Normal REST endpoint must ignore ?token= and ?ticket=
         MockHttpServletRequest normalReq = new MockHttpServletRequest("GET", "/api/v1/workflows");
-        normalReq.setParameter("token", token);
+        normalReq.setParameter("token", jwt);
+        normalReq.setParameter("ticket", ticket.ticket());
         filter.doFilter(normalReq, new MockHttpServletResponse(), new MockFilterChain());
         assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
 
-        // SSE stream endpoint accepts ?token=
+        // 2) SSE stream endpoint must reject long-lived JWT in ?token=
+        MockHttpServletRequest queryJwtReq = new MockHttpServletRequest("GET", "/api/v1/executions/101/stream");
+        queryJwtReq.setParameter("token", jwt);
+        filter.doFilter(queryJwtReq, new MockHttpServletResponse(), new MockFilterChain());
+        assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
+
+        // 3) SSE stream endpoint accepts valid ?ticket= bound to execution 101
         MockHttpServletRequest sseReq = new MockHttpServletRequest("GET", "/api/v1/executions/101/stream");
-        sseReq.setParameter("token", token);
+        sseReq.setParameter("ticket", ticket.ticket());
         filter.doFilter(sseReq, new MockHttpServletResponse(), new MockFilterChain());
+        assertThat(SecurityContextHolder.getContext().getAuthentication()).isNotNull();
+        assertThat(((SecurityUser) SecurityContextHolder.getContext().getAuthentication().getPrincipal()).userId())
+                .isEqualTo(9L);
+
+        // 4) Replaying the consumed single-use ticket must be rejected
+        SecurityContextHolder.clearContext();
+        MockHttpServletRequest replayReq = new MockHttpServletRequest("GET", "/api/v1/executions/101/stream");
+        replayReq.setParameter("ticket", ticket.ticket());
+        filter.doFilter(replayReq, new MockHttpServletResponse(), new MockFilterChain());
+        assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
+
+        // 5) Ticket bound to execution 101 must be rejected on execution 202
+        SseTicketService.IssuedTicket ticketFor101 = ticketService.issueTicket(carol, 101L);
+        MockHttpServletRequest wrongExecReq = new MockHttpServletRequest("GET", "/api/v1/executions/202/stream");
+        wrongExecReq.setParameter("ticket", ticketFor101.ticket());
+        filter.doFilter(wrongExecReq, new MockHttpServletResponse(), new MockFilterChain());
+        assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
+
+        // 6) Authorization: Bearer header still works directly on SSE stream endpoint
+        MockHttpServletRequest bearerSseReq = new MockHttpServletRequest("GET", "/api/v1/executions/101/stream");
+        bearerSseReq.addHeader("Authorization", "Bearer " + jwt);
+        filter.doFilter(bearerSseReq, new MockHttpServletResponse(), new MockFilterChain());
         assertThat(SecurityContextHolder.getContext().getAuthentication()).isNotNull();
         assertThat(((SecurityUser) SecurityContextHolder.getContext().getAuthentication().getPrincipal()).userId())
                 .isEqualTo(9L);

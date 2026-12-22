@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -78,6 +79,15 @@ public class DagScheduler {
                                       Map<String, Object> triggerPayload,
                                       Map<String, NodeExecutionResult> reusedResults,
                                       ExecutionEventListener listener) {
+        return execute(executionId, dag, triggerPayload, reusedResults, listener, 0L);
+    }
+
+    public DagExecutionResult execute(Long executionId,
+                                      CompiledDag dag,
+                                      Map<String, Object> triggerPayload,
+                                      Map<String, NodeExecutionResult> reusedResults,
+                                      ExecutionEventListener listener,
+                                      long overallTimeoutMs) {
         ExecutionEventListener safeListener = (listener == null) ? ExecutionEventListener.NOOP : listener;
         Map<String, NodeExecutionResult> safeReused = (reusedResults == null) ? Map.of() : reusedResults;
 
@@ -90,25 +100,40 @@ public class DagScheduler {
         long execStartNanos = System.nanoTime();
 
         RunState state = new RunState(executionId, dag, triggerPayload, safeReused, safeListener);
-        state.run(virtualExecutor);
+        state.run(virtualExecutor, overallTimeoutMs);
+        state.markTerminated();
 
         Instant execEnd = Instant.now();
         long totalMs = (System.nanoTime() - execStartNanos) / 1_000_000L;
 
-        // Mark any unexecuted nodes (e.g. downstream of a failed node) as SKIPPED so nothing stays PENDING
+        // Finalize any nodes without a terminal record so nothing stays stranded in PENDING or RUNNING
         if (state.hasFailure()) {
             Instant now = Instant.now();
             for (String nodeId : dag.topologicalOrder()) {
                 if (!state.records.containsKey(nodeId)) {
-                    NodeDef unstarted = dag.getNode(nodeId);
-                    NodeExecutionRecord skipRec = new NodeExecutionRecord(
-                            unstarted.id(), unstarted.label(), unstarted.type(),
-                            NodeStatus.SKIPPED, 0, false,
-                            Map.of(), Map.of(), null,
-                            "Skipped due to upstream failure", now, now, 0L
-                    );
-                    state.records.put(nodeId, skipRec);
-                    safeNotify(() -> safeListener.onNodeSkipped(skipRec), "onNodeSkipped", nodeId);
+                    NodeDef unresolved = dag.getNode(nodeId);
+                    if (state.timedOut && state.activeNodeFutures.containsKey(nodeId)) {
+                        NodeExecutionRecord timeoutRec = new NodeExecutionRecord(
+                                unresolved.id(), unresolved.label(), unresolved.type(),
+                                NodeStatus.FAILED, 1, false,
+                                Map.of(), Map.of(), null,
+                                "Execution timed out after " + overallTimeoutMs + "ms", execStart, now, totalMs
+                        );
+                        state.records.put(nodeId, timeoutRec);
+                        safeNotify(() -> safeListener.onNodeFailed(timeoutRec), "onNodeFailed", nodeId);
+                    } else {
+                        String skipReason = state.timedOut
+                                ? "Skipped due to execution timeout"
+                                : "Skipped due to upstream failure";
+                        NodeExecutionRecord skipRec = new NodeExecutionRecord(
+                                unresolved.id(), unresolved.label(), unresolved.type(),
+                                NodeStatus.SKIPPED, 0, false,
+                                Map.of(), Map.of(), null,
+                                skipReason, now, now, 0L
+                        );
+                        state.records.put(nodeId, skipRec);
+                        safeNotify(() -> safeListener.onNodeSkipped(skipRec), "onNodeSkipped", nodeId);
+                    }
                 }
             }
         }
@@ -161,6 +186,9 @@ public class DagScheduler {
         private final CompletableFuture<Void> completionFuture = new CompletableFuture<>();
 
         private volatile boolean failed = false;
+        private volatile boolean timedOut = false;
+        private volatile boolean terminated = false;
+        private volatile long overallTimeoutMs = 0L;
         private volatile String firstErrorMessage = null;
 
         RunState(Long executionId,
@@ -184,7 +212,12 @@ public class DagScheduler {
             return failed;
         }
 
-        void run(ExecutorService executor) {
+        void markTerminated() {
+            terminated = true;
+        }
+
+        void run(ExecutorService executor, long overallTimeoutMs) {
+            this.overallTimeoutMs = overallTimeoutMs;
             List<String> initialNodes = dag.entryNodeIds();
             if (initialNodes.isEmpty()) {
                 completionFuture.complete(null);
@@ -195,7 +228,36 @@ public class DagScheduler {
                     dispatchNodeLocked(entryId, executor);
                 }
             }
-            completionFuture.join();
+            if (overallTimeoutMs > 0L) {
+                try {
+                    completionFuture.get(overallTimeoutMs, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException ex) {
+                    triggerOverallTimeout(overallTimeoutMs);
+                    try {
+                        completionFuture.get(1500, TimeUnit.MILLISECONDS);
+                    } catch (Exception ignored) {
+                        // Proceed even if an uninterruptible node ignores cancellation
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    triggerOverallTimeout(overallTimeoutMs);
+                } catch (ExecutionException ignored) {
+                    // completionFuture is only completed normally
+                }
+            } else {
+                completionFuture.join();
+            }
+        }
+
+        private void triggerOverallTimeout(long timeoutMs) {
+            synchronized (lock) {
+                if (!failed) {
+                    failed = true;
+                    timedOut = true;
+                    firstErrorMessage = "Execution timed out after " + timeoutMs + "ms";
+                }
+            }
+            cancelActiveSiblings(null);
         }
 
         private void dispatchNodeLocked(String nodeId, ExecutorService executor) {
@@ -251,8 +313,8 @@ public class DagScheduler {
                 final Map<String, Object> inputForHook = resolvedInput;
 
                 for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-                    if (failed || Thread.currentThread().isInterrupted()) {
-                        throw new InterruptedException("Execution aborted because another branch failed");
+                    if (failed || terminated || Thread.currentThread().isInterrupted()) {
+                        throw new InterruptedException("Execution aborted");
                     }
                     executedAttempts = attempt;
                     final int currentAttempt = attempt;
@@ -263,7 +325,7 @@ public class DagScheduler {
                         break;
                     } catch (Throwable ex) {
                         lastFailure = ex;
-                        boolean canRetry = isRetryable(ex) && attempt < maxAttempts && !failed;
+                        boolean canRetry = isRetryable(ex) && attempt < maxAttempts && !failed && !terminated;
                         if (!canRetry) {
                             break;
                         }
@@ -280,6 +342,9 @@ public class DagScheduler {
                 if (lastFailure != null) {
                     throw lastFailure;
                 }
+                if (terminated) {
+                    return;
+                }
 
                 long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
                 recordNodeOutput(node, result.output());
@@ -294,14 +359,17 @@ public class DagScheduler {
                 safeNotify(() -> listener.onNodeCompleted(rec), "onNodeCompleted", nodeId);
                 onNodeSucceeded(nodeId, result.selectedHandle(), executor);
             } catch (Throwable ex) {
-                boolean wasInterruptedBySiblingFailure = failed
+                boolean wasInterruptedByStop = failed
                         && (ex instanceof InterruptedException || ex instanceof CancellationException);
                 if (ex instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
                 }
+                if (terminated) {
+                    return;
+                }
 
                 long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
-                if (wasInterruptedBySiblingFailure) {
+                if (wasInterruptedByStop && !timedOut) {
                     NodeExecutionRecord skipRec = new NodeExecutionRecord(
                             node.id(), node.label(), node.type(),
                             NodeStatus.SKIPPED, executedAttempts, false,
@@ -313,7 +381,9 @@ public class DagScheduler {
                     return;
                 }
 
-                String errMsg = extractErrorMessage(ex);
+                String errMsg = (wasInterruptedByStop && timedOut)
+                        ? "Execution timed out after " + overallTimeoutMs + "ms"
+                        : extractErrorMessage(ex);
                 NodeExecutionRecord rec = new NodeExecutionRecord(
                         node.id(), node.label(), node.type(),
                         NodeStatus.FAILED, Math.max(1, executedAttempts), false,
@@ -358,12 +428,12 @@ public class DagScheduler {
 
         private void cancelActiveSiblings(String failedNodeId) {
             activeAttemptFutures.forEach((id, future) -> {
-                if (!id.equals(failedNodeId) && !future.isDone()) {
+                if (!Objects.equals(id, failedNodeId) && !future.isDone()) {
                     future.cancel(true);
                 }
             });
             activeNodeFutures.forEach((id, future) -> {
-                if (!id.equals(failedNodeId) && !future.isDone()) {
+                if (!Objects.equals(id, failedNodeId) && !future.isDone()) {
                     future.cancel(true);
                 }
             });

@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.flowcraft.common.BusinessException;
 import com.flowcraft.common.ErrorCode;
 import com.flowcraft.common.SensitiveDataMasker;
+import com.flowcraft.config.FlowCraftProperties;
 import com.flowcraft.engine.executor.NodeExecutionResult;
 import com.flowcraft.engine.executor.NodeExecutor;
 import com.flowcraft.engine.executor.NodeExecutorRegistry;
@@ -34,6 +35,9 @@ import com.flowcraft.module.execution.mapper.WfExecutionMapper;
 import com.flowcraft.module.execution.mapper.WfNodeExecutionMapper;
 import com.flowcraft.module.workflow.entity.WfWorkflow;
 import com.flowcraft.module.workflow.mapper.WfWorkflowMapper;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -43,6 +47,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
@@ -51,9 +56,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 @Service
 public class WorkflowExecutionService {
+
+    private static final Logger log = LoggerFactory.getLogger(WorkflowExecutionService.class);
 
     private final WfWorkflowMapper workflowMapper;
     private final WfExecutionMapper executionMapper;
@@ -64,6 +74,9 @@ public class WorkflowExecutionService {
     private final ObjectMapper objectMapper;
     private final ObjectMapper canonicalMapper;
     private final ExecutionEventPublisher eventPublisher;
+    private final FlowCraftProperties properties;
+    private final ExecutorService asyncExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ConcurrentHashMap<Long, Integer> activeRunsByUser = new ConcurrentHashMap<>();
 
     public WorkflowExecutionService(WfWorkflowMapper workflowMapper,
                                     WfExecutionMapper executionMapper,
@@ -73,7 +86,21 @@ public class WorkflowExecutionService {
                                     DagScheduler dagScheduler,
                                     ObjectMapper objectMapper) {
         this(workflowMapper, executionMapper, nodeExecutionMapper,
-                dagParser, executorRegistry, dagScheduler, objectMapper, ExecutionEventPublisher.NOOP);
+                dagParser, executorRegistry, dagScheduler, objectMapper,
+                ExecutionEventPublisher.NOOP, new FlowCraftProperties());
+    }
+
+    public WorkflowExecutionService(WfWorkflowMapper workflowMapper,
+                                    WfExecutionMapper executionMapper,
+                                    WfNodeExecutionMapper nodeExecutionMapper,
+                                    DagParser dagParser,
+                                    NodeExecutorRegistry executorRegistry,
+                                    DagScheduler dagScheduler,
+                                    ObjectMapper objectMapper,
+                                    ExecutionEventPublisher eventPublisher) {
+        this(workflowMapper, executionMapper, nodeExecutionMapper,
+                dagParser, executorRegistry, dagScheduler, objectMapper,
+                eventPublisher, new FlowCraftProperties());
     }
 
     @Autowired
@@ -84,7 +111,8 @@ public class WorkflowExecutionService {
                                     NodeExecutorRegistry executorRegistry,
                                     DagScheduler dagScheduler,
                                     ObjectMapper objectMapper,
-                                    ExecutionEventPublisher eventPublisher) {
+                                    ExecutionEventPublisher eventPublisher,
+                                    FlowCraftProperties properties) {
         this.workflowMapper = workflowMapper;
         this.executionMapper = executionMapper;
         this.nodeExecutionMapper = nodeExecutionMapper;
@@ -94,6 +122,16 @@ public class WorkflowExecutionService {
         this.objectMapper = objectMapper;
         this.canonicalMapper = objectMapper.copy().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
         this.eventPublisher = (eventPublisher == null) ? ExecutionEventPublisher.NOOP : eventPublisher;
+        this.properties = (properties == null) ? new FlowCraftProperties() : properties;
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        asyncExecutor.shutdownNow();
+    }
+
+    public int activeRunCount(Long ownerId) {
+        return activeRunsByUser.getOrDefault(ownerId, 0);
     }
 
     public ValidateGraphResponse validateDraft(Long ownerId, Long workflowId) {
@@ -110,23 +148,32 @@ public class WorkflowExecutionService {
     }
 
     public ExecutionDetailDto dryRunDraft(Long ownerId, Long workflowId, Map<String, Object> triggerPayload) {
+        return dryRunDraft(ownerId, workflowId, triggerPayload, false);
+    }
+
+    public ExecutionDetailDto dryRunDraft(Long ownerId,
+                                          Long workflowId,
+                                          Map<String, Object> triggerPayload,
+                                          boolean async) {
         WfWorkflow workflow = requireOwnedWorkflow(ownerId, workflowId);
         CompiledDag dag = compileAndValidateExecutors(workflow.getDraftGraphJson());
         Map<String, Object> safePayload = (triggerPayload == null) ? Map.of() : triggerPayload;
-        return runCompiledDag(ownerId, workflow, dag, "MANUAL", null, safePayload, Map.of());
+        return runCompiledDag(ownerId, workflow, dag, "MANUAL", null, safePayload, Map.of(), async);
     }
 
     public ExecutionDetailDto resumeExecution(Long ownerId,
                                               Long parentExecutionId,
                                               Map<String, Object> overrideTriggerPayload,
                                               List<String> forceRerunNodeIds) {
-        WfExecution parent = executionMapper.selectById(parentExecutionId);
-        if (parent == null) {
-            throw new BusinessException(ErrorCode.NOT_FOUND, "Execution not found");
-        }
-        if (!ownerId.equals(parent.getOwnerId())) {
-            throw new BusinessException(ErrorCode.FORBIDDEN, "You do not own this execution");
-        }
+        return resumeExecution(ownerId, parentExecutionId, overrideTriggerPayload, forceRerunNodeIds, false);
+    }
+
+    public ExecutionDetailDto resumeExecution(Long ownerId,
+                                              Long parentExecutionId,
+                                              Map<String, Object> overrideTriggerPayload,
+                                              List<String> forceRerunNodeIds,
+                                              boolean async) {
+        WfExecution parent = assertOwnedExecution(ownerId, parentExecutionId);
         if (!ExecutionStatus.FAILED.name().equals(parent.getStatus())) {
             throw new BusinessException(ErrorCode.BAD_REQUEST,
                     "Only FAILED executions can be resumed, current status: " + parent.getStatus());
@@ -202,7 +249,7 @@ public class WorkflowExecutionService {
             reusedResults.put(nodeId, new NodeExecutionResult(prevOutput, selectedHandle));
         }
 
-        return runCompiledDag(ownerId, workflow, dag, "RESUME", parent.getId(), effectivePayload, reusedResults);
+        return runCompiledDag(ownerId, workflow, dag, "RESUME", parent.getId(), effectivePayload, reusedResults, async);
     }
 
     private ExecutionDetailDto runCompiledDag(Long ownerId,
@@ -211,7 +258,52 @@ public class WorkflowExecutionService {
                                               String triggerType,
                                               Long parentExecutionId,
                                               Map<String, Object> triggerPayload,
-                                              Map<String, NodeExecutionResult> reusedResults) {
+                                              Map<String, NodeExecutionResult> reusedResults,
+                                              boolean async) {
+        acquireUserRunSlot(ownerId);
+        PreparedRun prepared;
+        try {
+            prepared = prepareRun(ownerId, workflow, dag, triggerType, parentExecutionId, triggerPayload);
+        } catch (Throwable ex) {
+            releaseUserRunSlot(ownerId);
+            throw ex;
+        }
+
+        if (async) {
+            try {
+                asyncExecutor.submit(() -> {
+                    try {
+                        executePreparedDag(prepared, workflow, dag, triggerPayload, reusedResults, false);
+                    } catch (Throwable ex) {
+                        log.error("Async execution {} terminated unexpectedly: {}",
+                                prepared.execution().getId(), ex.getMessage(), ex);
+                    } finally {
+                        releaseUserRunSlot(ownerId);
+                    }
+                });
+            } catch (Throwable ex) {
+                markUnexpectedFailure(prepared.execution().getId(), workflow.getId(), System.nanoTime(), ex);
+                releaseUserRunSlot(ownerId);
+                throw ex;
+            }
+            return prepared.initialSnapshot();
+        }
+
+        try {
+            executePreparedDag(prepared, workflow, dag, triggerPayload, reusedResults, true);
+            return getExecutionDetail(ownerId, prepared.execution().getId());
+        } finally {
+            releaseUserRunSlot(ownerId);
+        }
+    }
+
+    private PreparedRun prepareRun(Long ownerId,
+                                   WfWorkflow workflow,
+                                   CompiledDag dag,
+                                   String triggerType,
+                                   Long parentExecutionId,
+                                   Map<String, Object> triggerPayload) {
+        LocalDateTime now = LocalDateTime.now();
         WfExecution execution = new WfExecution();
         execution.setWorkflowId(workflow.getId());
         execution.setVersionId(null);
@@ -221,11 +313,13 @@ public class WorkflowExecutionService {
         execution.setStatus(ExecutionStatus.RUNNING.name());
         execution.setTriggerPayload(toJson(triggerPayload));
         execution.setGraphJson(workflow.getDraftGraphJson());
-        execution.setStartedAt(LocalDateTime.now());
+        execution.setStartedAt(now);
+        execution.setCreatedAt(now);
         executionMapper.insert(execution);
         eventPublisher.publish(ExecutionStreamEvent.executionStarted(execution.getId(), workflow.getId(), triggerType));
 
         Map<String, Long> nodeRowIds = new LinkedHashMap<>();
+        List<WfNodeExecution> nodeRows = new ArrayList<>();
         for (String nodeId : dag.topologicalOrder()) {
             NodeDef node = dag.getNode(nodeId);
             WfNodeExecution nodeRow = new WfNodeExecution();
@@ -239,7 +333,22 @@ public class WorkflowExecutionService {
             nodeRow.setReused(0);
             nodeExecutionMapper.insert(nodeRow);
             nodeRowIds.put(nodeId, nodeRow.getId());
+            nodeRows.add(nodeRow);
         }
+
+        ExecutionDetailDto initialSnapshot = toDetailDto(execution, nodeRows);
+        return new PreparedRun(execution, nodeRowIds, initialSnapshot);
+    }
+
+    private void executePreparedDag(PreparedRun prepared,
+                                    WfWorkflow workflow,
+                                    CompiledDag dag,
+                                    Map<String, Object> triggerPayload,
+                                    Map<String, NodeExecutionResult> reusedResults,
+                                    boolean rethrowOnUnexpected) {
+        Long executionId = prepared.execution().getId();
+        Map<String, Long> nodeRowIds = prepared.nodeRowIds();
+        long startNanos = System.nanoTime();
 
         ExecutionEventListener persistenceListener = new ExecutionEventListener() {
             @Override
@@ -254,7 +363,7 @@ public class WorkflowExecutionService {
                             .set(WfNodeExecution::getInputJson, toJson(safeInput))
                             .set(WfNodeExecution::getStartedAt, LocalDateTime.now()));
                 }
-                eventPublisher.publish(ExecutionStreamEvent.nodeStarted(execution.getId(), workflow.getId(), node, attempt));
+                eventPublisher.publish(ExecutionStreamEvent.nodeStarted(executionId, workflow.getId(), node, attempt));
             }
 
             @Override
@@ -270,38 +379,39 @@ public class WorkflowExecutionService {
                             .set(WfNodeExecution::getErrorMessage, retryMsg));
                 }
                 eventPublisher.publish(ExecutionStreamEvent.nodeRetrying(
-                        execution.getId(), workflow.getId(), node, failedAttempt, maxRetries, nextBackoffMs, lastError));
+                        executionId, workflow.getId(), node, failedAttempt, maxRetries, nextBackoffMs, lastError));
             }
 
             @Override
             public void onNodeCompleted(NodeExecutionRecord rec) {
                 updateNodeFinalSnapshot(nodeRowIds.get(rec.nodeId()), rec);
                 eventPublisher.publish(ExecutionStreamEvent.nodeTerminal(
-                        "NODE_COMPLETED", execution.getId(), workflow.getId(), rec));
+                        "NODE_COMPLETED", executionId, workflow.getId(), rec));
             }
 
             @Override
             public void onNodeSkipped(NodeExecutionRecord rec) {
                 updateNodeFinalSnapshot(nodeRowIds.get(rec.nodeId()), rec);
                 eventPublisher.publish(ExecutionStreamEvent.nodeTerminal(
-                        "NODE_SKIPPED", execution.getId(), workflow.getId(), rec));
+                        "NODE_SKIPPED", executionId, workflow.getId(), rec));
             }
 
             @Override
             public void onNodeFailed(NodeExecutionRecord rec) {
                 updateNodeFinalSnapshot(nodeRowIds.get(rec.nodeId()), rec);
                 eventPublisher.publish(ExecutionStreamEvent.nodeTerminal(
-                        "NODE_FAILED", execution.getId(), workflow.getId(), rec));
+                        "NODE_FAILED", executionId, workflow.getId(), rec));
             }
         };
 
         try {
+            long overallTimeoutMs = Math.max(0L, properties.getExecution().getOverallTimeoutMs());
             DagExecutionResult result = dagScheduler.execute(
-                    execution.getId(), dag, triggerPayload, reusedResults, persistenceListener
+                    executionId, dag, triggerPayload, reusedResults, persistenceListener, overallTimeoutMs
             );
 
             executionMapper.update(null, new LambdaUpdateWrapper<WfExecution>()
-                    .eq(WfExecution::getId, execution.getId())
+                    .eq(WfExecution::getId, executionId)
                     .set(WfExecution::getStatus, result.status().name())
                     .set(WfExecution::getErrorMessage, result.errorMessage())
                     .set(WfExecution::getStartedAt, toLocalDateTime(result.startedAt()))
@@ -309,22 +419,63 @@ public class WorkflowExecutionService {
                     .set(WfExecution::getDurationMs, result.durationMs()));
 
             eventPublisher.publish(ExecutionStreamEvent.executionFinished(
-                    execution.getId(), workflow.getId(), result.status(), result.durationMs(), result.errorMessage()));
-
-            return getExecutionDetail(ownerId, execution.getId());
+                    executionId, workflow.getId(), result.status(), result.durationMs(), result.errorMessage()));
         } catch (Throwable ex) {
-            String errMsg = (ex.getMessage() != null && !ex.getMessage().isBlank())
-                    ? ex.getMessage()
-                    : ex.getClass().getSimpleName();
+            markUnexpectedFailure(executionId, workflow.getId(), startNanos, ex);
+            if (rethrowOnUnexpected) {
+                throw ex;
+            }
+        }
+    }
+
+    private void markUnexpectedFailure(Long executionId, Long workflowId, long startNanos, Throwable ex) {
+        String errMsg = (ex.getMessage() != null && !ex.getMessage().isBlank())
+                ? ex.getMessage()
+                : ex.getClass().getSimpleName();
+        long durationMs = Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
+        try {
             executionMapper.update(null, new LambdaUpdateWrapper<WfExecution>()
-                    .eq(WfExecution::getId, execution.getId())
+                    .eq(WfExecution::getId, executionId)
                     .set(WfExecution::getStatus, ExecutionStatus.FAILED.name())
                     .set(WfExecution::getErrorMessage, "Unexpected execution error: " + errMsg)
-                    .set(WfExecution::getFinishedAt, LocalDateTime.now()));
-            eventPublisher.publish(ExecutionStreamEvent.executionFinished(
-                    execution.getId(), workflow.getId(), ExecutionStatus.FAILED, 0L, errMsg));
-            throw ex;
+                    .set(WfExecution::getFinishedAt, LocalDateTime.now())
+                    .set(WfExecution::getDurationMs, durationMs));
+        } catch (Throwable dbEx) {
+            log.error("Failed to persist terminal FAILED status for execution {}: {}", executionId, dbEx.getMessage());
         }
+        eventPublisher.publish(ExecutionStreamEvent.executionFinished(
+                executionId, workflowId, ExecutionStatus.FAILED, durationMs, errMsg));
+    }
+
+    private void acquireUserRunSlot(Long ownerId) {
+        int limit = Math.max(1, properties.getExecution().getMaxConcurrentPerUser());
+        boolean[] acquired = {false};
+        activeRunsByUser.compute(ownerId, (k, existing) -> {
+            int current = (existing == null) ? 0 : existing;
+            if (current >= limit) {
+                return existing;
+            }
+            acquired[0] = true;
+            return current + 1;
+        });
+        if (!acquired[0]) {
+            throw new BusinessException(ErrorCode.RATE_LIMITED,
+                    "Too many concurrent running executions (max " + limit + " per user)");
+        }
+    }
+
+    private void releaseUserRunSlot(Long ownerId) {
+        activeRunsByUser.computeIfPresent(ownerId, (k, existing) -> {
+            int next = existing - 1;
+            return next <= 0 ? null : next;
+        });
+    }
+
+    private record PreparedRun(
+            WfExecution execution,
+            Map<String, Long> nodeRowIds,
+            ExecutionDetailDto initialSnapshot
+    ) {
     }
 
     private Set<String> expandDownstreamInvalidations(CompiledDag dag, Set<String> seedNodeIds) {
@@ -378,7 +529,7 @@ public class WorkflowExecutionService {
         return rows.stream().map(this::toSummary).toList();
     }
 
-    public ExecutionDetailDto getExecutionDetail(Long ownerId, Long executionId) {
+    public WfExecution assertOwnedExecution(Long ownerId, Long executionId) {
         WfExecution execution = executionMapper.selectById(executionId);
         if (execution == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "Execution not found");
@@ -386,11 +537,19 @@ public class WorkflowExecutionService {
         if (!ownerId.equals(execution.getOwnerId())) {
             throw new BusinessException(ErrorCode.FORBIDDEN, "You do not own this execution");
         }
+        return execution;
+    }
+
+    public ExecutionDetailDto getExecutionDetail(Long ownerId, Long executionId) {
+        WfExecution execution = assertOwnedExecution(ownerId, executionId);
         List<WfNodeExecution> nodeRows = nodeExecutionMapper.selectList(new LambdaQueryWrapper<WfNodeExecution>()
                 .eq(WfNodeExecution::getExecutionId, executionId)
                 .orderByAsc(WfNodeExecution::getId));
-        List<NodeExecutionSnapshotDto> nodeDtos = nodeRows.stream().map(this::toNodeDto).toList();
+        return toDetailDto(execution, nodeRows);
+    }
 
+    private ExecutionDetailDto toDetailDto(WfExecution execution, List<WfNodeExecution> nodeRows) {
+        List<NodeExecutionSnapshotDto> nodeDtos = nodeRows.stream().map(this::toNodeDto).toList();
         return new ExecutionDetailDto(
                 execution.getId(),
                 execution.getWorkflowId(),

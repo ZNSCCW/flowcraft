@@ -44,3 +44,9 @@ flowcraft:
     allow-private-network: ${FLOWCRAFT_ALLOW_PRIVATE_NETWORK:false}
     max-redirects: 3
     max-response-bytes: 1048576
+  execution:
+    max-concurrent-per-user: ${FLOWCRAFT_MAX_CONCURRENT_PER_USER:5}
+    overall-timeout-ms: ${FLOWCRAFT_EXECUTION_OVERALL_TIMEOUT_MS:300000}
+    sse-timeout-ms: ${FLOWCRAFT_SSE_TIMEOUT_MS:300000}
+    sse-heartbeat-interval-ms: ${FLOWCRAFT_SSE_HEARTBEAT_INTERVAL_MS:15000}
+    stream-ticket-ttl-seconds: ${FLOWCRAFT_STREAM_TICKET_TTL_SECONDS:30}

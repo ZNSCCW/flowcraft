@@ -11,6 +11,7 @@ public class FlowCraftProperties {
     private Credential credential = new Credential();
     private Cors cors = new Cors();
     private Http http = new Http();
+    private Execution execution = new Execution();
 
     public Jwt getJwt() {
         return jwt;
@@ -42,6 +43,14 @@ public class FlowCraftProperties {
 
     public void setHttp(Http http) {
         this.http = http;
+    }
+
+    public Execution getExecution() {
+        return execution;
+    }
+
+    public void setExecution(Execution execution) {
+        this.execution = execution;
     }
 
     public static class Jwt {
@@ -116,6 +125,54 @@ public class FlowCraftProperties {
 
         public void setMaxResponseBytes(int maxResponseBytes) {
             this.maxResponseBytes = maxResponseBytes;
+        }
+    }
+
+    public static class Execution {
+        private int maxConcurrentPerUser = 5;
+        private long overallTimeoutMs = 300_000L;
+        private long sseTimeoutMs = 300_000L;
+        private long sseHeartbeatIntervalMs = 15_000L;
+        private long streamTicketTtlSeconds = 30L;
+
+        public int getMaxConcurrentPerUser() {
+            return maxConcurrentPerUser;
+        }
+
+        public void setMaxConcurrentPerUser(int maxConcurrentPerUser) {
+            this.maxConcurrentPerUser = maxConcurrentPerUser;
+        }
+
+        public long getOverallTimeoutMs() {
+            return overallTimeoutMs;
+        }
+
+        public void setOverallTimeoutMs(long overallTimeoutMs) {
+            this.overallTimeoutMs = overallTimeoutMs;
+        }
+
+        public long getSseTimeoutMs() {
+            return sseTimeoutMs;
+        }
+
+        public void setSseTimeoutMs(long sseTimeoutMs) {
+            this.sseTimeoutMs = sseTimeoutMs;
+        }
+
+        public long getSseHeartbeatIntervalMs() {
+            return sseHeartbeatIntervalMs;
+        }
+
+        public void setSseHeartbeatIntervalMs(long sseHeartbeatIntervalMs) {
+            this.sseHeartbeatIntervalMs = sseHeartbeatIntervalMs;
+        }
+
+        public long getStreamTicketTtlSeconds() {
+            return streamTicketTtlSeconds;
+        }
+
+        public void setStreamTicketTtlSeconds(long streamTicketTtlSeconds) {
+            this.streamTicketTtlSeconds = streamTicketTtlSeconds;
         }
     }
 }
