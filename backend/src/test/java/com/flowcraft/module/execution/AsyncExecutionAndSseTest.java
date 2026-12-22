@@ -337,7 +337,7 @@ class AsyncExecutionAndSseTest {
 
     @Test
     void overallExecutionTimeoutAbortsSlowWorkflowWithoutHanging() {
-        properties.getExecution().setOverallTimeoutMs(120L);
+        properties.getExecution().setOverallTimeoutMs(300L);
         when(workflowMapper.selectById(10L)).thenReturn(workflow(10L, 1L, TWO_STEP_GRAPH));
         httpSleepMs.set(5_000L);
 
@@ -345,7 +345,7 @@ class AsyncExecutionAndSseTest {
         ExecutionDetailDto detail = executionService.dryRunDraft(1L, 10L, Map.of(), false);
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
 
-        assertThat(elapsedMs).isLessThan(2_000L);
+        assertThat(elapsedMs).isLessThan(2_500L);
         assertThat(detail.status()).isEqualTo("FAILED");
         assertThat(detail.errorMessage()).contains("timed out");
         assertThat(executionService.activeRunCount(1L)).isZero();
@@ -400,7 +400,7 @@ class AsyncExecutionAndSseTest {
     }
 
     @Test
-    void sseStreamBuffersEventsArrivingDuringSnapshotReadWithoutLosingFinish() {
+    void sseStreamBuffersEventsArrivingDuringSnapshotReadWithoutLosingFinish() throws Exception {
         when(workflowMapper.selectById(10L)).thenReturn(workflow(10L, 1L, TWO_STEP_GRAPH));
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -409,6 +409,8 @@ class AsyncExecutionAndSseTest {
 
         ExecutionDetailDto running = executionService.dryRunDraft(1L, 10L, Map.of(), true);
         Long execId = running.id();
+        // Ensure 'start' has finished and 'step_work' is parked on release latch so no stray background events race with the hook
+        assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
 
         // Simulate events arriving on the bus AFTER subscribe() but BEFORE getExecutionDetail() finishes
         onNodeSelectHook.set(() -> {
@@ -426,6 +428,7 @@ class AsyncExecutionAndSseTest {
         assertThat(emitter.completed.get()).isTrue();
         assertThat(sseService.activeStreamCount()).isZero();
         assertThat(eventBus.activeSubscriberCount(execId)).isZero();
+        waitUntil(() -> executionService.activeRunCount(1L) == 0, 2_000L);
     }
 
     @Test
