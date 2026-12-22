@@ -129,3 +129,36 @@ export interface ExecutionDetail {
   createdAt: string
   nodes: NodeExecutionSnapshot[]
 }
+
+export interface ResumeExecutionRequest {
+  overrideTriggerPayload?: Record<string, unknown> | null
+  forceRerunNodeIds?: string[] | null
+}
+
+export interface StreamTicketResponse {
+  ticket: string
+  expiresInSeconds: number
+}
+
+export type ExecutionStreamEventType =
+  | 'EXECUTION_STARTED'
+  | 'NODE_STARTED'
+  | 'NODE_RETRYING'
+  | 'NODE_COMPLETED'
+  | 'NODE_SKIPPED'
+  | 'NODE_FAILED'
+  | 'EXECUTION_FINISHED'
+
+export interface ExecutionStreamEvent {
+  eventType: ExecutionStreamEventType
+  executionId: number
+  workflowId: number
+  nodeId: string | null
+  nodeName: string | null
+  status: string
+  attemptCount: number | null
+  reused: boolean | null
+  durationMs: number | null
+  message: string | null
+  timestamp: number
+}
