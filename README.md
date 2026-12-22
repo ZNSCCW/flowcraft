@@ -1,5 +1,8 @@
 # FlowCraft
 
+[![CI](https://github.com/ZNSCCW/flowcraft/actions/workflows/ci.yml/badge.svg)](https://github.com/ZNSCCW/flowcraft/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 基于 **DAG（有向无环图）** 的可视化自动化与 AI 工作流编排平台。
 
 ## 技术栈
@@ -44,3 +47,6 @@
 - [x] **M3**：节点超时与指数退避重试、总超时预算与单用户并发限流、基于 SHA-256 指纹级联失效的断点续跑、Redis Pub/Sub + 一次性 Ticket SSE 实时画布高亮，以及 HTTP 防 SSRF / SpEL AST 白名单安全加固
 - [ ] **M4**：动态 Cron 调度（Redis 分布式锁）、Webhook 网关（幂等与 Lua 限流）、加密凭证、不可变版本发布与 LLM/Notify/Delay 节点
 - [ ] **M5**：内置 3 套一键演示模板、ECharts 统计大盘、集成测试 CI 与文档收尾
+
+## 开源协议
+本项目基于 [MIT License](LICENSE) 开源。
